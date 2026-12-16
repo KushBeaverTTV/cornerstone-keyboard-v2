@@ -73,6 +73,7 @@ import com.cornerstone.keyboard.predict.SuggestionItem
 import com.cornerstone.keyboard.predict.SwipeDecoder
 import com.cornerstone.keyboard.predict.TouchModel
 import com.cornerstone.keyboard.predict.TypingStats
+import com.cornerstone.keyboard.llm.LmAutocorrect
 import com.cornerstone.keyboard.settings.SettingsActivity
 import com.cornerstone.keyboard.theme.SystemThemeWatcher
 import com.cornerstone.keyboard.theme.ThemeEngine
@@ -171,6 +172,11 @@ class CornerstoneImeService :
     private var touchModelOffsets by mutableStateOf<Map<Char, Pair<Float, Float>>>(emptyMap())
     private var statsSaveJob: Job? = null
     private var touchSaveJob: Job? = null
+
+    // On-device LM autocorrect judge (Qwen3.5-0.8B): debounced, off the main thread
+    private var lmCorrectedWord by mutableStateOf<String?>(null)
+    private var lmCorrectedFor: String? = null
+    private var lmJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -807,6 +813,7 @@ class CornerstoneImeService :
                     },
                 )
                 refreshSuggestions()
+                scheduleLmJudge()
             }
         }
     }
@@ -945,8 +952,100 @@ class CornerstoneImeService :
             maxSuggestions = 3,
         )
         typingStats.recordSuggestLatency(System.nanoTime() - started)
-        suggestions = result.items
-        currentAutoCorrect = result.autoCorrectWord
+        var items = result.items
+        var autoCorrect = result.autoCorrectWord
+
+        // On-device LM overlay: when the tiny model has judged THIS word (debounced
+        // in the background while the user was still typing), its verdict wins.
+        val lm = lmCorrectedWord
+        if (lm != null && composing.isNotEmpty() && lmCorrectedFor == composing.lowercase()) {
+            if (lm == composing.lowercase()) {
+                // LM says the typed word is right -> veto any statistical autocorrect
+                autoCorrect = null
+            } else if (settings.autoCorrect) {
+                autoCorrect = lm
+            }
+            if (lm != composing.lowercase()) {
+                // LM's word becomes the top suggestion; drop statistical duplicates
+                val merged = ArrayList<SuggestionItem>(items.size + 1)
+                merged.add(SuggestionItem(lm))
+                for (item in items) {
+                    if (merged.size >= 3) break
+                    if (item.word.lowercase() != lm) merged.add(item)
+                }
+                items = merged
+            }
+        }
+        suggestions = items
+        currentAutoCorrect = autoCorrect
+    }
+
+    /**
+     * Kick a debounced on-device LM judgement for the word being composed.
+     * Fast typists cancel it on the next keystroke; a pause lets the tiny model
+     * weigh in before the space bar commits the word. Never on the main thread.
+     */
+    private fun scheduleLmJudge() {
+        lmJob?.cancel()
+        val composing = inputSnapshot.composingWord
+        if (composing.length < 2 || inputSnapshot.isPrivateField || !settings.showSuggestions) {
+            lmCorrectedWord = null
+            lmCorrectedFor = null
+            return
+        }
+        val lower = composing.lowercase()
+        // Already judged this exact word?
+        if (lmCorrectedFor == lower && lmCorrectedWord != null) return
+        // Common exact word with nothing to fix: no reason to burn battery
+        val topWord = suggestions.firstOrNull()?.word?.lowercase()
+        if (currentAutoCorrect == null && topWord == lower) {
+            lmCorrectedWord = null
+            lmCorrectedFor = null
+            return
+        }
+        if (!LmAutocorrect.isModelAvailable(this)) {
+            android.util.Log.i("LmAutocorrect", "skip '$composing': model not found at ${getExternalFilesDir(null)?.absolutePath}/models")
+            return
+        }
+
+        val options = buildList {
+            add(lower)
+            currentAutoCorrect?.let { add(it.lowercase()) }
+            addAll(suggestions.map { it.word.lowercase() })
+        }.filter { it.isNotEmpty() && !it.contains(' ') && it.length <= 24 }.distinct().take(4)
+        if (options.size < 2) return
+        android.util.Log.i("LmAutocorrect", "scheduling for '$composing' options=$options")
+
+        lmJob = serviceScope.launch {
+            delay(140L)
+            val before = inputBridge.getTextBeforeCursor(160)
+            val contextBefore = if (before.endsWith(composing, ignoreCase = true)) {
+                before.dropLast(composing.length)
+            } else {
+                before
+            }
+            val wordSnapshot = composing
+            val started = System.nanoTime()
+            val picked = withContext(Dispatchers.IO) {
+                LmAutocorrect.judge(
+                    context = this@CornerstoneImeService,
+                    contextBefore = contextBefore,
+                    typedWord = wordSnapshot,
+                    candidates = options,
+                )
+            }
+            typingStats.recordLmRun(System.nanoTime() - started)
+            scheduleStatsSave()
+            if (picked == null) return@launch
+            // Only trust the verdict if the word being typed is still the same one
+            if (inputSnapshot.composingWord.equals(wordSnapshot, ignoreCase = false)) {
+                lmCorrectedWord = picked
+                lmCorrectedFor = wordSnapshot.lowercase()
+                typingStats.recordLmVerdict(veto = picked == wordSnapshot.lowercase())
+                scheduleStatsSave()
+                refreshSuggestions()
+            }
+        }
     }
 
     private fun captureDraftFromField(wholeField: Boolean): String {

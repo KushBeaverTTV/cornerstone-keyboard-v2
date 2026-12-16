@@ -161,6 +161,50 @@ class PredictionAndSwipeTest {
     }
 
     @Test
+    fun lmPromptAndParserAreTight() {
+        val prompt = com.cornerstone.keyboard.llm.LmPrompt.buildJudgePrompt(
+            contextBefore = "i will",
+            typedWord = "kove",
+            options = listOf("kove", "love", "move"),
+        )
+        assertTrue(prompt.contains("i will ___"))
+        assertTrue(prompt.contains("Options: kove, love, move"))
+        assertTrue(prompt.endsWith("<|im_start|>assistant\n\n\n\n"))
+
+        val parse = com.cornerstone.keyboard.llm.LmPrompt.parseJudgeAnswer(
+            "\n love \n", listOf("kove", "love", "move"),
+        )
+        assertEquals("love", parse)
+        assertEquals(
+            "love",
+            com.cornerstone.keyboard.llm.LmPrompt.parseJudgeAnswer("The answer is love.", listOf("kove", "love", "move")),
+        )
+        assertEquals(
+            null,
+            com.cornerstone.keyboard.llm.LmPrompt.parseJudgeAnswer("I cannot", listOf("kove", "love", "move")),
+        )
+        assertEquals(null, com.cornerstone.keyboard.llm.LmPrompt.parseJudgeAnswer("", listOf("kove", "love")))
+        // Model wrapped its reasoning in its own think block: answer is after it
+        assertEquals(
+            "love",
+            com.cornerstone.keyboard.llm.LmPrompt.parseJudgeAnswer(
+                "\u003cthink\u003e\n\n\u003c/think\u003e\n\nlove", listOf("kove", "love", "move"),
+            ),
+        )
+        assertEquals(
+            "love",
+            com.cornerstone.keyboard.llm.LmPrompt.parseJudgeAnswer(
+                "think\u003c/think\u003e\n\nlove", listOf("kove", "love", "move"),
+            ),
+        )
+        // Ambiguous answer mentioning two options is rejected (falls back to statistics)
+        assertEquals(
+            null,
+            com.cornerstone.keyboard.llm.LmPrompt.parseJudgeAnswer("love or move", listOf("kove", "love", "move")),
+        )
+    }
+
+    @Test
     fun personalDictionaryAndBlacklistAreRespected() {
         val engine = loadBundledDictionary()
         engine.updatePersonalDictionary(listOf("KushBeaver"))

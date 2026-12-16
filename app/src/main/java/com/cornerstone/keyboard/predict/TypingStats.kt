@@ -23,6 +23,11 @@ class TypingStats {
         val suggestRuns: Long = 0,
         val suggestTotalNanos: Long = 0,
         val suggestMaxNanos: Long = 0,
+        val lmVerdicts: Long = 0,
+        val lmVetoes: Long = 0,
+        val lmRuns: Long = 0,
+        val lmTotalNanos: Long = 0,
+        val lmMaxNanos: Long = 0,
     )
 
     private var snapshot = Snapshot()
@@ -53,6 +58,26 @@ class TypingStats {
             suggestTotalNanos = snapshot.suggestTotalNanos + nanos,
             suggestMaxNanos = maxOf(snapshot.suggestMaxNanos, nanos),
         )
+    }
+
+    fun recordLmRun(nanos: Long) = synchronized(this) {
+        snapshot = snapshot.copy(
+            lmRuns = snapshot.lmRuns + 1,
+            lmTotalNanos = snapshot.lmTotalNanos + nanos,
+            lmMaxNanos = maxOf(snapshot.lmMaxNanos, nanos),
+        )
+    }
+
+    fun recordLmVerdict(veto: Boolean) = synchronized(this) {
+        snapshot = snapshot.copy(
+            lmVerdicts = snapshot.lmVerdicts + 1,
+            lmVetoes = snapshot.lmVetoes + if (veto) 1 else 0,
+        )
+    }
+
+    fun avgLmMs(): Double {
+        val s = get()
+        return if (s.lmRuns == 0L) 0.0 else s.lmTotalNanos.toDouble() / s.lmRuns / 1_000_000.0
     }
 
     fun get(): Snapshot = synchronized(this) { snapshot }

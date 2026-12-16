@@ -73,6 +73,7 @@ import com.cornerstone.keyboard.data.KeyboardMode
 import com.cornerstone.keyboard.data.KeyboardPrefsStore
 import com.cornerstone.keyboard.predict.TouchModel
 import com.cornerstone.keyboard.predict.TypingStats
+import com.cornerstone.keyboard.llm.LmAutocorrect
 import com.cornerstone.keyboard.data.KeyboardSettings
 import com.cornerstone.keyboard.data.LanguageId
 import com.cornerstone.keyboard.data.LayoutId
@@ -398,6 +399,11 @@ private fun SetupTab(
         )
         Text(
             "Suggestion compute ${"%.1f".format(stats.avgSuggestMs())} ms avg · ${s.suggestMaxNanos / 1_000_000} ms worst · ${touch.snapshot().size} keys calibrated",
+            color = palette.keyText, fontSize = 12.sp,
+        )
+        val lmModelPresent = remember { LmAutocorrect.isModelAvailable(context) }
+        Text(
+            "LM judge (Qwen3.5-0.8B on-device): ${if (lmModelPresent) "model installed" else "model not found on phone"} · ${s.lmVerdicts} verdicts (${s.lmVetoes} vetoes) · ${"%.0f".format(stats.avgLmMs())} ms avg · ${s.lmMaxNanos / 1_000_000} ms worst",
             color = palette.keyText, fontSize = 12.sp,
         )
         Text(
