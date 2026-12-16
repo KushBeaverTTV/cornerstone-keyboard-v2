@@ -35,7 +35,17 @@ data class PendingUndoReplacement(
     val committedText: String,
     val originalText: String,
     val restoreComposing: Boolean,
+    val kind: UndoKind = UndoKind.GENERIC,
 )
+
+enum class UndoKind {
+    GENERIC,
+    AUTO_CORRECT,
+    EXPANSION,
+    DOUBLE_SPACE,
+    SWIPE_COMMIT,
+    SUGGESTION_PICK,
+}
 
 data class InputSnapshot(
     val page: KeyboardPage = KeyboardPage.ALPHA,
@@ -136,6 +146,8 @@ class InputController(
         expansionLookup: (String) -> String? = { null },
         onWordCommitted: (word: String) -> Unit = {},
         onSentenceBoundary: (beforeCursor: String) -> Unit = {},
+        onAutoCorrectApplied: (word: String) -> Unit = {},
+        onUndoReverted: (undo: PendingUndoReplacement) -> Unit = {},
     ): InputSnapshot {
         when (key.role) {
             KeyRole.SHIFT -> handleShiftTap()
@@ -152,7 +164,7 @@ class InputController(
                 val nextShift = computeAutoShift(bridge, snapshot.fieldContext, settings.autoCapitalize, snapshot.shiftState)
                 snapshot = snapshot.copy(page = KeyboardPage.ALPHA, shiftState = nextShift)
             }
-            KeyRole.BACKSPACE -> handleBackspace(bridge, settings)
+            KeyRole.BACKSPACE -> handleBackspace(bridge, settings, onUndoReverted)
             KeyRole.SPACE -> handleSpace(
                 bridge = bridge,
                 settings = settings,
@@ -160,6 +172,7 @@ class InputController(
                 expansionLookup = expansionLookup,
                 onWordCommitted = onWordCommitted,
                 onSentenceBoundary = onSentenceBoundary,
+                onAutoCorrectApplied = onAutoCorrectApplied,
             )
             KeyRole.ENTER -> {
                 commitComposingWithOptionalCorrection(
@@ -168,6 +181,7 @@ class InputController(
                     autoCorrectCandidate = autoCorrectCandidate,
                     expansionLookup = expansionLookup,
                     onWordCommitted = onWordCommitted,
+                    onAutoCorrectApplied = onAutoCorrectApplied,
                 )
                 pendingUndo = null
                 bridge.sendEnterOrAction(snapshot.imeAction)
@@ -183,6 +197,7 @@ class InputController(
                 expansionLookup = expansionLookup,
                 onWordCommitted = onWordCommitted,
                 onSentenceBoundary = onSentenceBoundary,
+                onAutoCorrectApplied = onAutoCorrectApplied,
             )
             KeyRole.EMOJI, KeyRole.LANGUAGE_SWITCH -> {
                 // Handled by IME UI layer.
@@ -241,6 +256,7 @@ class InputController(
                 committedText = cased + suffix,
                 originalText = original,
                 restoreComposing = true,
+                kind = UndoKind.SUGGESTION_PICK,
             )
         } else {
             // Next-word prediction (no active composing word): insert smart space if needed.
@@ -287,6 +303,7 @@ class InputController(
             committedText = commit,
             originalText = "",
             restoreComposing = false,
+            kind = UndoKind.SWIPE_COMMIT,
         )
         if (!snapshot.isPrivateField) {
             onWordCommitted(cased)
@@ -441,6 +458,7 @@ class InputController(
         expansionLookup: (String) -> String?,
         onWordCommitted: (String) -> Unit,
         onSentenceBoundary: (String) -> Unit,
+        onAutoCorrectApplied: (String) -> Unit,
     ) {
         val now = clockMs()
         dismissDeleteUndo()
@@ -454,7 +472,7 @@ class InputController(
                 expanded != null -> {
                     val commit = "$expanded "
                     bridge.commitText(commit, 1)
-                    pendingUndo = PendingUndoReplacement(commit, original, restoreComposing = true)
+                    pendingUndo = PendingUndoReplacement(commit, original, restoreComposing = true, kind = UndoKind.EXPANSION)
                     snapshot = snapshot.copy(composingWord = "")
                 }
                 settings.autoCorrect && !autoCorrectCandidate.isNullOrBlank() &&
@@ -462,8 +480,9 @@ class InputController(
                     val cased = applyCasingFromOriginal(autoCorrectCandidate, original, ShiftState.OFF)
                     val commit = "$cased "
                     bridge.commitText(commit, 1)
-                    pendingUndo = PendingUndoReplacement(commit, original, restoreComposing = true)
+                    pendingUndo = PendingUndoReplacement(commit, original, restoreComposing = true, kind = UndoKind.AUTO_CORRECT)
                     if (!snapshot.isPrivateField) onWordCommitted(cased)
+                    onAutoCorrectApplied(cased)
                     snapshot = snapshot.copy(composingWord = "")
                 }
                 else -> {
@@ -488,7 +507,7 @@ class InputController(
             if (before.length >= 2 && before.last() == ' ' && before[before.length - 2].isLetterOrDigit()) {
                 bridge.deleteSurroundingText(1, 0)
                 bridge.commitText(". ", 1)
-                pendingUndo = PendingUndoReplacement(". ", "  ", restoreComposing = false)
+                pendingUndo = PendingUndoReplacement(". ", "  ", restoreComposing = false, kind = UndoKind.DOUBLE_SPACE)
                 lastSpaceTapMs = 0L
                 val nextShift = computeAutoShift(bridge, snapshot.fieldContext, settings.autoCapitalize, snapshot.shiftState)
                 snapshot = snapshot.copy(shiftState = nextShift)
@@ -507,7 +526,7 @@ class InputController(
                 bridge.deleteSurroundingText(tailWord.length, 0)
                 val commit = "$expanded "
                 bridge.commitText(commit, 1)
-                pendingUndo = PendingUndoReplacement(commit, tailWord, restoreComposing = false)
+                pendingUndo = PendingUndoReplacement(commit, tailWord, restoreComposing = false, kind = UndoKind.EXPANSION)
                 lastSpaceTapMs = now
                 val nextShift = computeAutoShift(bridge, snapshot.fieldContext, settings.autoCapitalize, snapshot.shiftState)
                 snapshot = snapshot.copy(shiftState = nextShift)
@@ -536,6 +555,7 @@ class InputController(
         expansionLookup: (String) -> String?,
         onWordCommitted: (String) -> Unit,
         onSentenceBoundary: (String) -> Unit,
+        onAutoCorrectApplied: (String) -> Unit,
     ) {
         dismissDeleteUndo()
         // Apostrophe inside a word stays part of composing word (e.g. "don't", "I'm").
@@ -550,6 +570,7 @@ class InputController(
             autoCorrectCandidate = autoCorrectCandidate,
             expansionLookup = expansionLookup,
             onWordCommitted = onWordCommitted,
+            onAutoCorrectApplied = onAutoCorrectApplied,
         )
         pendingUndo = null
 
@@ -579,7 +600,11 @@ class InputController(
         snapshot = snapshot.copy(shiftState = nextShift)
     }
 
-    private fun handleBackspace(bridge: InputBridge, settings: KeyboardSettings) {
+    private fun handleBackspace(
+        bridge: InputBridge,
+        settings: KeyboardSettings,
+        onUndoReverted: (PendingUndoReplacement) -> Unit = {},
+    ) {
         // 1. One-tap undo of last autocorrect, expansion, double-space period, or swipe commit!
         val undo = pendingUndo
         if (undo != null) {
@@ -595,6 +620,7 @@ class InputController(
                         bridge.commitText(undo.originalText, 1)
                     }
                 }
+                onUndoReverted(undo)
                 val nextShift = computeAutoShift(bridge, snapshot.fieldContext, settings.autoCapitalize, snapshot.shiftState)
                 snapshot = snapshot.copy(shiftState = nextShift)
                 return
@@ -633,6 +659,7 @@ class InputController(
         autoCorrectCandidate: String?,
         expansionLookup: (String) -> String?,
         onWordCommitted: (String) -> Unit,
+        onAutoCorrectApplied: (String) -> Unit = {},
     ) {
         val original = snapshot.composingWord
         if (original.isEmpty()) return
@@ -645,6 +672,7 @@ class InputController(
         }
         bridge.commitText(finalWord, 1)
         if (!snapshot.isPrivateField) onWordCommitted(finalWord)
+        if (finalWord != original && expanded == null) onAutoCorrectApplied(finalWord)
         snapshot = snapshot.copy(composingWord = "")
     }
 

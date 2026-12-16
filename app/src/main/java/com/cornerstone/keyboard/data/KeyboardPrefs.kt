@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.cornerstone.keyboard.BuildConfig
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -279,6 +280,8 @@ object PrefKeys {
     val RECENT_EMOJIS_CSV = stringPreferencesKey("recent_emojis_csv")
     val FAVORITE_TOOLS_CSV = stringPreferencesKey("favorite_tools_csv")
     val EMOJI_SKIN_TONE = stringPreferencesKey("emoji_skin_tone")
+    val TOUCH_MODEL_JSON = stringPreferencesKey("touch_model_json")
+    val TYPING_STATS_JSON = stringPreferencesKey("typing_stats_json")
 }
 
 class KeyboardPrefsStore(private val context: Context) {
@@ -372,6 +375,9 @@ class KeyboardPrefsStore(private val context: Context) {
             prefs[key] = value
         }
     }
+
+    suspend fun <T> read(key: Preferences.Key<T>): T? =
+        context.cornerstoneDataStore.data.first()[key]
 
     suspend fun applyBackup(payload: SettingsBackupPayload) {
         context.cornerstoneDataStore.edit { p ->

@@ -71,6 +71,8 @@ import com.cornerstone.keyboard.layout.ShiftState
 import com.cornerstone.keyboard.predict.PredictionEngine
 import com.cornerstone.keyboard.predict.SuggestionItem
 import com.cornerstone.keyboard.predict.SwipeDecoder
+import com.cornerstone.keyboard.predict.TouchModel
+import com.cornerstone.keyboard.predict.TypingStats
 import com.cornerstone.keyboard.settings.SettingsActivity
 import com.cornerstone.keyboard.theme.SystemThemeWatcher
 import com.cornerstone.keyboard.theme.ThemeEngine
@@ -163,6 +165,13 @@ class CornerstoneImeService :
     private var lastPreviousWord: String? = null
     private var aiFixExpiryJob: Job? = null
 
+    // Adaptive touch calibration + local-only typing health stats
+    private val touchModel = TouchModel()
+    private val typingStats = TypingStats()
+    private var touchModelOffsets by mutableStateOf<Map<Char, Pair<Float, Float>>>(emptyMap())
+    private var statsSaveJob: Job? = null
+    private var touchSaveJob: Job? = null
+
     override fun onCreate() {
         super.onCreate()
         savedStateController.performRestore(null)
@@ -198,7 +207,10 @@ class CornerstoneImeService :
                 PredictionEngine.parseWordListJson(settings.wordBlacklistJson)
             )
             syncPcDictationProfileBackground()
+            touchModel.restore(prefsStore.read(PrefKeys.TOUCH_MODEL_JSON) ?: "")
+            typingStats.restore(prefsStore.read(PrefKeys.TYPING_STATS_JSON) ?: "")
             withContext(Dispatchers.Main) {
+                touchModelOffsets = touchModel.snapshot()
                 refreshSuggestions()
             }
         }
@@ -333,6 +345,8 @@ class CornerstoneImeService :
                                 onLongPressAgent = { cycleActiveAgent() },
                                 onSuggestionClick = { item ->
                                     haptics.onKeyPress(activeSettings, strong = false)
+                                    typingStats.recordSuggestionPick()
+                                    scheduleStatsSave()
                                     inputSnapshot = inputController.onSuggestionPicked(
                                         word = item.word,
                                         bridge = inputBridge,
@@ -450,7 +464,9 @@ class CornerstoneImeService :
                                             previousWord = prevWord,
                                         )
                                         val best = candidates.firstOrNull() ?: return@launch
+                                        typingStats.recordSwipeCommit()
                                         withContext(Dispatchers.Main) {
+                                            scheduleStatsSave()
                                             haptics.onKeyPress(swipeSettings, strong = false)
                                             if (useInternalInput) {
                                                 val sep = if (internalInputText.isNotEmpty() && !internalInputText.endsWith(' ')) " " else ""
@@ -475,6 +491,16 @@ class CornerstoneImeService :
                                     }
                                 } else {
                                     null
+                                },
+                                touchModel = touchModelOffsets,
+                                onTouchSample = { char, dx, dy ->
+                                    if (!snap.isPrivateField && !activeSettings.incognitoMode) {
+                                        typingStats.recordTap()
+                                        touchModel.record(char, dx, dy)
+                                        touchModelOffsets = touchModel.snapshot()
+                                        scheduleTouchModelSave()
+                                        scheduleStatsSave()
+                                    }
                                 },
                                 onFloatingDrag = { dxFrac, dLiftDp ->
                                     val nextX = (activeSettings.floatingOffsetXFraction + dxFrac).coerceIn(0f, 1f)
@@ -774,6 +800,11 @@ class CornerstoneImeService :
                     expansionLookup = { word -> expansionsCache[word] ?: pcReplacementRules[word] },
                     onWordCommitted = { committed -> onWordCommitted(committed) },
                     onSentenceBoundary = { before -> maybeOfferAiFix(before) },
+                    onAutoCorrectApplied = { typingStats.recordAutoCorrect(applied = true); scheduleStatsSave() },
+                    onUndoReverted = { undo ->
+                        if (undo.kind == UndoKind.AUTO_CORRECT) typingStats.recordAutoCorrect(applied = false)
+                        scheduleStatsSave()
+                    },
                 )
                 refreshSuggestions()
             }
@@ -816,6 +847,11 @@ class CornerstoneImeService :
         super.onFinishInputView(finishingInput)
         dictationCoordinator.cancelAll()
         internalInputRequest = null
+        // Keyboard hide = a natural flush point for learned touch data & stats
+        serviceScope.launch {
+            prefsStore.set(PrefKeys.TYPING_STATS_JSON, typingStats.serialize())
+            prefsStore.set(PrefKeys.TOUCH_MODEL_JSON, touchModel.serialize())
+        }
         if (lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
             lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         }
@@ -878,6 +914,22 @@ class CornerstoneImeService :
         inputController.recordUndoPoint(inputBridge)
     }
 
+    private fun scheduleStatsSave() {
+        if (statsSaveJob?.isActive == true) return // one in-flight save coalesces bursts
+        statsSaveJob = serviceScope.launch {
+            delay(5_000L)
+            prefsStore.set(PrefKeys.TYPING_STATS_JSON, typingStats.serialize())
+        }
+    }
+
+    private fun scheduleTouchModelSave() {
+        if (touchSaveJob?.isActive == true) return
+        touchSaveJob = serviceScope.launch {
+            delay(10_000L)
+            prefsStore.set(PrefKeys.TOUCH_MODEL_JSON, touchModel.serialize())
+        }
+    }
+
     private fun refreshSuggestions() {
         if (!settings.showSuggestions || inputSnapshot.isPrivateField) {
             suggestions = emptyList()
@@ -885,12 +937,14 @@ class CornerstoneImeService :
             return
         }
         val composing = inputSnapshot.composingWord
+        val started = System.nanoTime()
         val result = predictionEngine.suggest(
             composingWord = composing,
             previousWord = lastPreviousWord,
             autoCorrectEnabled = settings.autoCorrect,
             maxSuggestions = 3,
         )
+        typingStats.recordSuggestLatency(System.nanoTime() - started)
         suggestions = result.items
         currentAutoCorrect = result.autoCorrectWord
     }

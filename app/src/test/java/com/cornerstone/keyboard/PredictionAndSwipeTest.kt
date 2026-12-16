@@ -3,6 +3,8 @@ package com.cornerstone.keyboard
 import com.cornerstone.keyboard.predict.PredictionEngine
 import com.cornerstone.keyboard.predict.SwipeDecoder
 import com.cornerstone.keyboard.dictation.DictationTextCleaner
+import com.cornerstone.keyboard.predict.TouchModel
+import com.cornerstone.keyboard.predict.TypingStats
 import com.cornerstone.keyboard.ui.NormalizedKeyCenter
 import com.cornerstone.keyboard.ui.SwipePoint
 import org.junit.Assert.assertEquals
@@ -121,6 +123,41 @@ class PredictionAndSwipeTest {
         val path = syntheticSwipeFor("you", centers)
         val decoded = SwipeDecoder.decode(path, centers, engine, maxResults = 3, previousWord = "thank")
         assertTrue("Expected 'you' in top 3 with bigram context, got $decoded", decoded.any { it == "you" })
+    }
+
+    @Test
+    fun touchModelLearnsClampsAndRoundTrips() {
+        val model = TouchModel()
+        repeat(10) { model.record('e', 0.28f, 0.10f) }
+        val (dx, dy) = model.offsetFor('e')
+        assertTrue(dx > 0.2f)
+        assertTrue(dy > 0.05f)
+        // Outlier beyond learn threshold is ignored
+        model.record('e', 1.5f, -1.5f)
+        assertTrue(model.offsetFor('e').first < 0.35f)
+        // Outliers at the clamp boundary get clamped, never beyond
+        repeat(64) { model.record('z', 0.55f, 0.55f) }
+        assertTrue(model.offsetFor('z').first <= 0.35f + 1e-6)
+        // Serialization round-trip
+        val restored = TouchModel().also { it.restore(model.serialize()) }
+        assertEquals(model.offsetFor('e').first, restored.offsetFor('e').first, 1e-4f)
+        assertEquals(model.totalSamples(), restored.totalSamples())
+    }
+
+    @Test
+    fun typingStatsCountersRatesAndRoundTrip() {
+        val stats = TypingStats()
+        stats.recordAutoCorrect(applied = true)
+        stats.recordAutoCorrect(applied = true)
+        stats.recordAutoCorrect(applied = false)
+        stats.recordSwipeCommit()
+        stats.recordSuggestionPick()
+        stats.recordSuggestLatency(2_000_000L)
+        stats.recordSuggestLatency(4_000_000L)
+        assertEquals(0.666, stats.autoCorrectKeepRate(), 0.01)
+        assertEquals(3.0, stats.avgSuggestMs(), 0.01)
+        val restored = TypingStats().also { it.restore(stats.serialize()) }
+        assertEquals(stats.get(), restored.get())
     }
 
     @Test

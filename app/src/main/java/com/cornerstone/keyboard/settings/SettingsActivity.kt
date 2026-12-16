@@ -71,6 +71,8 @@ import com.cornerstone.keyboard.agent.AgentLiveStatus
 import com.cornerstone.keyboard.data.DictationBackendType
 import com.cornerstone.keyboard.data.KeyboardMode
 import com.cornerstone.keyboard.data.KeyboardPrefsStore
+import com.cornerstone.keyboard.predict.TouchModel
+import com.cornerstone.keyboard.predict.TypingStats
 import com.cornerstone.keyboard.data.KeyboardSettings
 import com.cornerstone.keyboard.data.LanguageId
 import com.cornerstone.keyboard.data.LayoutId
@@ -370,6 +372,51 @@ private fun SetupTab(
             placeholder = { Text("Type, swipe, tap ✦ Agent Hub, or press Flow on the right…") },
             modifier = Modifier.fillMaxWidth(),
             minLines = 3,
+        )
+    }
+
+    SectionCard("5. TYPING HEALTH (LOCAL ONLY)", palette) {
+        val prefs = remember { KeyboardPrefsStore(context) }
+        val scope = rememberCoroutineScope()
+        var statsJson by remember { mutableStateOf<String?>(null) }
+        var touchesJson by remember { mutableStateOf<String?>(null) }
+        LaunchedEffect(Unit) {
+            statsJson = prefs.read(PrefKeys.TYPING_STATS_JSON)
+            touchesJson = prefs.read(PrefKeys.TOUCH_MODEL_JSON)
+        }
+        val stats = remember(statsJson) { TypingStats().also { it.restore(statsJson ?: "") } }
+        val touch = remember(touchesJson) { TouchModel().also { it.restore(touchesJson ?: "") } }
+        val s = stats.get()
+        Spacer(Modifier.height(2.dp))
+        Text(
+            "Autocorrect kept ${s.autoCorrectApplied} · undone ${s.autoCorrectReverted} (${(stats.autoCorrectKeepRate() * 100).toInt()}% hold rate)",
+            color = palette.keyText, fontSize = 12.sp,
+        )
+        Text(
+            "Swipe words ${s.swipeWordsCommitted} · suggestions tapped ${s.suggestionsPicked} · taps learned ${s.tapsRecorded}",
+            color = palette.keyText, fontSize = 12.sp,
+        )
+        Text(
+            "Suggestion compute ${"%.1f".format(stats.avgSuggestMs())} ms avg · ${s.suggestMaxNanos / 1_000_000} ms worst · ${touch.snapshot().size} keys calibrated",
+            color = palette.keyText, fontSize = 12.sp,
+        )
+        Text(
+            "Numbers never leave the phone; incognito fields are ignored.",
+            color = palette.keyHintText, fontSize = 11.sp,
+        )
+        Spacer(Modifier.height(4.dp))
+        OutlinedButton(
+            onClick = {
+                scope.launch {
+                    prefs.set(PrefKeys.TYPING_STATS_JSON, "")
+                    statsJson = ""
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Reset stats") }
+        Text(
+            "Adaptive touch calibration learns your grip the longer you type — give it a day before judging.",
+            color = palette.keyHintText, fontSize = 11.sp,
         )
     }
 }

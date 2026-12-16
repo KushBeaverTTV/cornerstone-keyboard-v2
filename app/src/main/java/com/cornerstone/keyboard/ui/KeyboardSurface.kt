@@ -123,6 +123,8 @@ fun KeyboardSurface(
     onSwipeFinished: (points: List<SwipePoint>, keyCenters: List<NormalizedKeyCenter>) -> Unit,
     onSpacebarLongPress: () -> Unit = {},
     smartKeyHitBoostCheck: ((candidateChar: Char) -> Boolean)? = null,
+    touchModel: Map<Char, Pair<Float, Float>> = emptyMap(),
+    onTouchSample: (Char, Float, Float) -> Unit = { _, _, _ -> },
     onFloatingDrag: (deltaXFraction: Float, deltaLiftDp: Float) -> Unit = { _, _ -> },
     onModeChange: (KeyboardMode) -> Unit,
     onKeyTouchDownHaptic: (strong: Boolean) -> Unit,
@@ -193,6 +195,8 @@ fun KeyboardSurface(
                         onBackspaceSwipeWord = onBackspaceSwipeWord,
                         onSwipeFinished = onSwipeFinished,
                         smartKeyHitBoostCheck = smartKeyHitBoostCheck,
+                        touchModel = touchModel,
+                        onTouchSample = onTouchSample,
                         onKeyTouchDownHaptic = onKeyTouchDownHaptic,
                         onGestureTickHaptic = onGestureTickHaptic,
                         modifier = Modifier.fillMaxWidth(),
@@ -239,6 +243,8 @@ fun KeyboardSurface(
             onBackspaceSwipeWord = onBackspaceSwipeWord,
             onSwipeFinished = onSwipeFinished,
             smartKeyHitBoostCheck = smartKeyHitBoostCheck,
+            touchModel = touchModel,
+            onTouchSample = onTouchSample,
             onKeyTouchDownHaptic = onKeyTouchDownHaptic,
             onGestureTickHaptic = onGestureTickHaptic,
             modifier = Modifier.weight(boardWeight),
@@ -314,6 +320,8 @@ private fun KeyGridSurface(
     onBackspaceSwipeWord: () -> Unit,
     onSwipeFinished: (List<SwipePoint>, List<NormalizedKeyCenter>) -> Unit,
     smartKeyHitBoostCheck: ((Char) -> Boolean)?,
+    touchModel: Map<Char, Pair<Float, Float>>,
+    onTouchSample: (Char, Float, Float) -> Unit,
     onKeyTouchDownHaptic: (Boolean) -> Unit,
     onGestureTickHaptic: () -> Unit,
     modifier: Modifier = Modifier,
@@ -332,6 +340,8 @@ private fun KeyGridSurface(
     val currentOnBkspSwipe by rememberUpdatedState(onBackspaceSwipeWord)
     val currentOnSwipeFinished by rememberUpdatedState(onSwipeFinished)
     val currentSmartBoost by rememberUpdatedState(smartKeyHitBoostCheck)
+    val currentTouchModel by rememberUpdatedState(touchModel)
+    val currentOnTouchSample by rememberUpdatedState(onTouchSample)
     val currentOnDownHaptic by rememberUpdatedState(onKeyTouchDownHaptic)
     val currentOnTickHaptic by rememberUpdatedState(onGestureTickHaptic)
 
@@ -430,7 +440,7 @@ private fun KeyGridSurface(
 
                                 if (change.changedToDownIgnoreConsumed()) {
                                     change.consume()
-                                    val hit = findNearestKey(currentPositioned, pos) ?: continue
+                                    val hit = findNearestKey(currentPositioned, pos, currentTouchModel) ?: continue
 
                                     // Fast thumb rolling: if another finger is already resting on a tap key,
                                     // commit that earlier finger immediately so fast typing feels instantaneous!
@@ -522,9 +532,20 @@ private fun KeyGridSurface(
                                                         keys = currentPositioned,
                                                         pos = pos,
                                                         boostCheck = if (currentSettings.smartKeyHitBoost) currentSmartBoost else null,
+                                                        touchModel = currentTouchModel,
                                                     ) ?: track.key
                                                 } else {
                                                     track.key
+                                                }
+                                                // Adaptive touch calibration: learn where this tap actually landed
+                                                val committedOut = releaseKey.spec.output
+                                                if (releaseKey.spec.role == KeyRole.LETTER && committedOut.length == 1) {
+                                                    val anchor = track.key.rect
+                                                    currentOnTouchSample(
+                                                        committedOut[0].lowercaseChar(),
+                                                        (track.downPos.x - anchor.center.x) / anchor.width.coerceAtLeast(1f),
+                                                        (track.downPos.y - anchor.center.y) / anchor.height.coerceAtLeast(1f),
+                                                    )
                                                 }
                                                 currentOnKeyPress(releaseKey.spec)
                                             }
@@ -601,7 +622,7 @@ private fun KeyGridSurface(
                                                 }
                                                 // Finger slid cleanly inside tap threshold -> update highlight
                                                 distTotal > 6f -> {
-                                                    val movedKey = findNearestKey(currentPositioned, pos)
+                                                    val movedKey = findNearestKey(currentPositioned, pos, currentTouchModel)
                                                     if (movedKey != null && movedKey.spec.id != track.key.spec.id && track.key.spec.role == KeyRole.LETTER) {
                                                         track.timerJob?.cancel()
                                                         track.key = movedKey
@@ -925,41 +946,56 @@ private fun findSmartKey(
     keys: List<PositionedKey>,
     pos: Offset,
     boostCheck: ((Char) -> Boolean)?,
+    touchModel: Map<Char, Pair<Float, Float>>,
 ): PositionedKey? {
-    val raw = findNearestKey(keys, pos) ?: return null
+    val raw = findNearestKey(keys, pos, touchModel) ?: return null
     if (boostCheck == null || raw.spec.role != KeyRole.LETTER || raw.spec.output.length != 1) return raw
     val rawChar = raw.spec.output[0].lowercaseChar()
     if (boostCheck(rawChar)) return raw
 
-    // Only consider boosting when the touch is near the edge of the keycap (>32% away from center)
-    val dxFrac = abs(pos.x - raw.rect.center.x) / (raw.rect.width / 2f).coerceAtLeast(1f)
+    // Only consider boosting when the touch is near the edge of the calibrated hotspot
+    val rawCenter = learnedCenterOf(raw, touchModel)
+    val distToRawCenter = hypot(pos.x - rawCenter.x, pos.y - rawCenter.y)
+    if (distToRawCenter <= raw.rect.width * 0.33f) return raw
+
+    // Nearest neighboring letter measured against calibrated per-key hotspots
+    val dxFrac = abs(pos.x - rawCenter.x) / (raw.rect.width / 2f).coerceAtLeast(1f)
     if (dxFrac < 0.55f) return raw
 
     val neighbor = keys
         .filter { it.spec.id != raw.spec.id && it.spec.role == KeyRole.LETTER && it.spec.output.length == 1 }
         .minByOrNull { pk ->
-            val cx = pos.x.coerceIn(pk.rect.left, pk.rect.right)
-            val cy = pos.y.coerceIn(pk.rect.top, pk.rect.bottom)
-            hypot(pos.x - cx, pos.y - cy)
+            val nc = learnedCenterOf(pk, touchModel)
+            hypot(pos.x - nc.x, pos.y - nc.y)
         } ?: return raw
 
-    val distToNeighbor = hypot(
-        pos.x - pos.x.coerceIn(neighbor.rect.left, neighbor.rect.right),
-        pos.y - pos.y.coerceIn(neighbor.rect.top, neighbor.rect.bottom),
-    )
-    if (distToNeighbor <= raw.rect.width * 0.42f && boostCheck(neighbor.spec.output[0].lowercaseChar())) {
+    val neighborCenter = learnedCenterOf(neighbor, touchModel)
+    val distToNeighbor = hypot(pos.x - neighborCenter.x, pos.y - neighborCenter.y)
+    if (distToNeighbor < distToRawCenter && boostCheck(neighbor.spec.output[0].lowercaseChar())) {
         return neighbor
     }
     return raw
 }
 
-private fun findNearestKey(keys: List<PositionedKey>, pos: Offset): PositionedKey? {
+private fun learnedCenterOf(pk: PositionedKey, touchModel: Map<Char, Pair<Float, Float>>): Offset {
+    if (pk.spec.role != KeyRole.LETTER || pk.spec.output.length != 1) return pk.rect.center
+    val o = touchModel[pk.spec.output[0].lowercaseChar()] ?: return pk.rect.center
+    return Offset(
+        pk.rect.center.x + o.first * pk.rect.width,
+        pk.rect.center.y + o.second * pk.rect.height,
+    )
+}
+
+private fun findNearestKey(
+    keys: List<PositionedKey>,
+    pos: Offset,
+    touchModel: Map<Char, Pair<Float, Float>> = emptyMap(),
+): PositionedKey? {
     // 1. Direct rect hit first
     keys.firstOrNull { it.rect.contains(pos) }?.let { return it }
-    // 2. Nearest key center (for taps landing in the 4dp gap between keycaps)
+    // 2. Nearest calibrated key hotspot (for borderline taps & the 4dp gap between keycaps)
     return keys.minByOrNull { pk ->
-        val cx = pos.x.coerceIn(pk.rect.left, pk.rect.right)
-        val cy = pos.y.coerceIn(pk.rect.top, pk.rect.bottom)
-        hypot(pos.x - cx, pos.y - cy)
+        val c = learnedCenterOf(pk, touchModel)
+        hypot(pos.x - c.x, pos.y - c.y)
     }
 }
