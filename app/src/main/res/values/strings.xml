@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Cornerstone Keyboard</string>
+    <string name="subtype_en_us">English (US)</string>
+    <string name="wispr_bridge_label">Cornerstone Wispr Link</string>
+    <string name="wispr_bridge_description">Allows Cornerstone Keyboard\'s right-side dictation key to activate Wispr Flow immediately when pressed. Scoped strictly to Wispr Flow\'s overlay; never reads passwords or other apps.</string>
+</resources>

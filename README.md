@@ -1,0 +1,20 @@
+# Cornerstone Keyboard v2
+
+Clean-room Android keyboard built from scratch in Kotlin + Jetpack Compose with zero FUTO or AOSP LatinIME code.
+
+## Finished Features
+
+- **Phone-first clarity & typing:** raw multi-touch rolling input (zero dropped keys during fast thumb typing), smart dictionary-aware key-hit boosting, QWERTY/Dvorak/Colemak, 7 languages (English, Spanish, French AZERTY, German QWERTZ, Portuguese, Italian, Russian Cyrillic) with Globe key & Spacebar-hold switching, dedicated optional number row, long-press hints/accents, Symbols 1/2, Number/Phone pads, URL/Email rows, resizable height & bottom cushion, and all 5 layout modes (**Full, One-Handed Left, One-Handed Right, Split, Floating**).
+- **Predictions, autocorrect & clean-room swipe:** 30,000-word MIT English frequency dictionary, spatial Damerau-Levenshtein autocorrect + 1-tap Backspace undo, contractions, bigram next-word prediction, personal dictionary, word blacklist, and a pure-Kotlin glide/swipe decoder with live trail rendering.
+- **Instant Wispr Flow on the right-side button:** tapping **Flow** activates Wispr Flow (`com.wispr.flowapp`) immediately via the privacy-locked **Cornerstone Wispr Link** bridge without leaving your app or double-committing text. Long-press the right button anytime to switch between **Wispr Flow**, **PC Quality Dictation** (auto-paired to `cornerstone-android-bridge` `:8787` with `/v1/profile` vocabulary & replacement sync), **Android Voice**, or **System Voice**.
+- **Automatic phone theming:** defaults to **Auto (Phone Theme)**—follows Material You / Monet colors (Android 12+) or wallpaper colors (Android 8.1–11) and light/dark mode live without restarting, plus Phone AMOLED, Cornerstone Night (`#000000` / `#FFFF00` / `#FFFFFF`), and High Contrast overrides.
+- **Live auto-connected Agent Hub:** runs `hub-bridge/keyboard_hub.py` (`cornerstone-keyboard-hub.service` on `:8899`) wired directly into **Kaori (Hermes)**, **Jarvis (Cornerstone PC + live vitals)**, **Claude**, **Codex**, and **Quick Polish (local Qwen 4 / Haiku)**. Auto-connect probes USB (`127.0.0.1:8899`) and Tailscale automatically with zero manual typing. Includes persistent threads, draft actions, whole-field toggle, Ask by Voice, IME-native follow-up typing, custom agents (Bearer token never leaks to foreign URLs), and full Cornerstone AI Fix guardrails (preserves negation, profanity, digits, and product glossary, with offline fallback).
+- **Complete daily-driver tool suite:** API 30+ Inline Autofill bar (password managers & OTPs), Emoji + Skin Tones + Kaomoji + Symbols picker with IME-native search, Clipboard history with pins & sensitive/password filtering, Text Edit pad, Text Expansion snippets, Device Controls (volume, media, flashlight, brightness), GIF picker (GIPHY / Klipy), customizable action strip, incognito/password guards, and secret-free JSON Settings Backup & Restore.
+
+## Build & Install to Phone
+
+```bash
+./install-to-phone.sh
+```
+
+That syncs your live PC Agent Hub & Dictation tokens into gitignored `local.properties`, runs all unit tests, builds `app/build/outputs/apk/debug/app-debug.apk`, installs over ADB, and sets up USB `adb reverse` for ports `8899` and `8787`.
