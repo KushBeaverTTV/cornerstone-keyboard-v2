@@ -399,23 +399,23 @@ object KeyboardLayouts {
         }
 
         val commaOrDomain = when (fieldContext) {
-            FieldContext.URL -> KeySpec(id = "dotcom", label = ".com", output = ".com", popups = listOf(".org", ".net", ".io", ".ai", ".dev"), weight = 1.05f, role = KeyRole.PUNCTUATION)
-            else -> KeySpec(id = "comma", label = ",", output = ",", popups = listOf("'", "\"", ";", ":"), weight = 0.88f, role = KeyRole.PUNCTUATION)
+            FieldContext.URL -> KeySpec(id = "dotcom", label = ".com", output = ".com", popups = listOf(".org", ".net", ".io", ".ai", ".dev"), weight = 1.08f, role = KeyRole.PUNCTUATION)
+            else -> KeySpec(id = "comma", label = ",", output = ",", popups = listOf("'", "\"", ";", ":"), weight = 0.96f, role = KeyRole.PUNCTUATION)
         }
 
         val periodKey = KeySpec(
             id = "period",
             label = ".",
             output = ".",
-            hint = "?",
+            hint = null,
             popups = listOf("?", "!", ",", "'", "\"", ":", ";", "-", "/", "@", "..."),
-            weight = 0.92f,
+            weight = 0.96f,
             role = KeyRole.PUNCTUATION,
         )
 
-        val spaceWeight = if (fieldContext == FieldContext.URL) 3.90f else 4.15f
+        val spaceWeight = if (fieldContext == FieldContext.URL) 3.85f else 4.05f
         val spaceKey = KeySpec(id = "space", label = language.spaceLabel, output = " ", weight = spaceWeight, role = KeyRole.SPACE)
-        val enterKey = KeySpec(id = "enter", label = imeAction.label, output = "\n", weight = 1.58f, role = KeyRole.ENTER)
+        val enterKey = KeySpec(id = "enter", label = imeAction.label, output = "\n", weight = 1.56f, role = KeyRole.ENTER)
 
         return KeyRow(listOf(leftSwitch, leftExtra, commaOrDomain, spaceKey, periodKey, enterKey))
     }

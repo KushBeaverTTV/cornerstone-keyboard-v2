@@ -132,8 +132,8 @@ object LmPrompt {
             "Text: \"$textWithBlank\"\n" +
             "Options: ${options.joinToString(", ")}\n" +
             "Answer:"
-        // Empty think block (same as v1): answer starts immediately, no reasoning tokens
-        return "<|im_start|>user\n$body<|im_end|>\n<|im_start|>assistant\n\n\n\n"
+        // Empty think block so Qwen3 starts the answer immediately with zero reasoning tokens
+        return "<|im_start|>user\n$body<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n"
     }
 
     /** Chat template, plain assistant header — the model emits its own think block. */

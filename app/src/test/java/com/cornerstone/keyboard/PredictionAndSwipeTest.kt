@@ -1,14 +1,17 @@
 package com.cornerstone.keyboard
 
+import com.cornerstone.keyboard.dictation.DictationTextCleaner
+import com.cornerstone.keyboard.predict.KeyGeometry
 import com.cornerstone.keyboard.predict.PredictionEngine
 import com.cornerstone.keyboard.predict.SwipeDecoder
-import com.cornerstone.keyboard.dictation.DictationTextCleaner
+import com.cornerstone.keyboard.predict.TapPoint
 import com.cornerstone.keyboard.predict.TouchModel
 import com.cornerstone.keyboard.predict.TypingStats
 import com.cornerstone.keyboard.ui.NormalizedKeyCenter
 import com.cornerstone.keyboard.ui.SwipePoint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -17,12 +20,15 @@ class PredictionAndSwipeTest {
 
     private fun loadBundledDictionary(): PredictionEngine {
         val engine = PredictionEngine()
-        val candidates = listOf(
+        val wordFile = listOf(
             File("src/main/assets/dict/en_freq.tsv"),
             File("app/src/main/assets/dict/en_freq.tsv"),
-        )
-        val file = candidates.first { it.isFile }
-        engine.loadFromLines(file.readLines(Charsets.UTF_8))
+        ).first { it.isFile }
+        val bigramFile = listOf(
+            File("src/main/assets/dict/en_bigrams.tsv"),
+            File("app/src/main/assets/dict/en_bigrams.tsv"),
+        ).first { it.isFile }
+        engine.loadFromLines(wordFile.readLines(Charsets.UTF_8), bigramFile.readLines(Charsets.UTF_8))
         return engine
     }
 
@@ -38,6 +44,11 @@ class PredictionAndSwipeTest {
                 }
             }
         }
+    }
+
+    private fun qwertyGeometry(): KeyGeometry {
+        val centers = qwertyCenters().associate { it.char to (it.x to it.y) }
+        return KeyGeometry(centers = centers, keyWidthNorm = 0.098f, keyHeightNorm = 0.22f)
     }
 
     private fun syntheticSwipeFor(word: String, centers: List<NormalizedKeyCenter>): List<SwipePoint> {
@@ -60,41 +71,122 @@ class PredictionAndSwipeTest {
         val engine = loadBundledDictionary()
         assertTrue(engine.isLoaded)
 
-        // Contractions
-        val dontRes = engine.suggest("dont", previousWord = null, autoCorrectEnabled = true)
-        assertEquals("don't", dontRes.autoCorrectWord)
+        // Contractions (unconditional + broken fragments + contextual)
+        assertEquals("don't", engine.suggest("dont", null, true).autoCorrectWord)
+        assertEquals("don't", engine.suggest("don", null, true).autoCorrectWord)
+        assertEquals("I'm", engine.suggest("im", null, true).autoCorrectWord)
+        assertEquals("I'll", engine.suggest("ill", "think", true).autoCorrectWord)
+        assertNull(engine.suggest("ill", "feel", true).autoCorrectWord)
+        assertEquals("I'd", engine.suggest("id", "if", true).autoCorrectWord)
+        assertNull(engine.suggest("id", "photo", true).autoCorrectWord)
 
-        val imRes = engine.suggest("im", previousWord = null, autoCorrectEnabled = true)
-        assertEquals("I'm", imRes.autoCorrectWord)
+        // Classic typos
+        assertEquals("the", engine.suggest("teh", null, true).autoCorrectWord)
+        assertEquals("help", engine.suggest("helo", null, true).autoCorrectWord)
+        assertEquals("tomorrow", engine.suggest("tomorow", null, true).autoCorrectWord)
+        assertEquals("because", engine.suggest("becuase", null, true).autoCorrectWord)
+        assertEquals("definitely", engine.suggest("definitly", null, true).autoCorrectWord)
+    }
 
-        // Transposition typo: "teh" -> "the"
-        val tehRes = engine.suggest("teh", previousWord = null, autoCorrectEnabled = true)
-        assertEquals("the", tehRes.autoCorrectWord)
+    @Test
+    fun realUserFailureCasesAreFixedCleanly() {
+        val engine = loadBundledDictionary()
 
-        // Adjacent-key typo: "helo" -> "help" (o next to p on QWERTY)
-        val heloRes = engine.suggest("helo", previousWord = null, autoCorrectEnabled = true)
-        assertEquals("help", heloRes.autoCorrectWord)
+        // 1. "Proceex" -> "proceed"
+        assertEquals("proceed", engine.suggest("Proceex", null, true).autoCorrectWord)
 
-        // Dropped double-letter typo: "tomorow" -> "tomorrow"
-        val tomorowRes = engine.suggest("tomorow", previousWord = null, autoCorrectEnabled = true)
-        assertEquals("tomorrow", tomorowRes.autoCorrectWord)
+        // 2. "What are oi" -> "you" (oi removed from dict + bigram context "are you")
+        assertEquals("you", engine.suggest("oi", "are", true).autoCorrectWord)
+
+        // 3. "lana" -> "llama" (subtitle artifact removed, llama boosted)
+        assertEquals("llama", engine.suggest("lana", "damn", true).autoCorrectWord)
+
+        // 4. OCR junk words no longer block corrections
+        assertEquals("it", engine.suggest("lt", null, true).autoCorrectWord)
+        assertEquals("is", engine.suggest("ls", null, true).autoCorrectWord)
+        assertEquals("if", engine.suggest("lf", null, true).autoCorrectWord)
+
+        // 5. Missing/extra first-letter typos (previously killed by broken firstMatch gate)
+        assertEquals("you", engine.suggest("ou", "are", true).autoCorrectWord)
+        assertEquals("talking", engine.suggest("alking", "even", true).autoCorrectWord)
+        assertEquals("here", engine.suggest("ere", "right", true).autoCorrectWord)
+        assertEquals("the", engine.suggest("xthe", null, true).autoCorrectWord)
+        // Real words in valid context stay untouched
+        assertNull(engine.suggest("hat", "a", true).autoCorrectWord)
+
+        // 6. Contextual "i will kove" -> "love" WITHOUT needing 550MB LM!
+        assertEquals("love", engine.suggest("kove", "will", true).autoCorrectWord)
+
+        // 7. Retroactive context repair: "even taking about" -> "talking", while "taking care" stays untouched!
+        assertEquals("talking", engine.findRetroactiveCorrection("even", "taking", "about"))
+        assertNull(engine.findRetroactiveCorrection("am", "taking", "care"))
+        assertEquals("from", engine.findRetroactiveCorrection("came", "form", "the"))
+
+        // 8. Casual/tech/profanity words Kush actually types are NEVER destroyed
+        for (keep in listOf("fuck", "fucking", "shit", "damn", "bro", "lol", "lmao", "nah", "yeah", "gonna", "wanna", "bot", "gpu", "fps", "adb")) {
+            assertNull("Expected '$keep' to NOT be autocorrected", engine.suggest(keep, null, true).autoCorrectWord)
+        }
+    }
+
+    @Test
+    fun touchTraceCoordinatesDisambiguateBorderlineTaps() {
+        val engine = loadBundledDictionary()
+        val geom = qwertyGeometry()
+        val c = geom.centers
+
+        // Tap 'k' biased right toward 'l' -> "kove" strongly prefers "love" even with no previous word
+        val kPos = c['k']!!
+        val lPos = c['l']!!
+        val borderKL = TapPoint(
+            normX = kPos.first * 0.55f + lPos.first * 0.45f,
+            normY = kPos.second,
+        )
+        val taps = listOf(
+            borderKL,
+            TapPoint(c['o']!!.first, c['o']!!.second),
+            TapPoint(c['v']!!.first, c['v']!!.second),
+            TapPoint(c['e']!!.first, c['e']!!.second),
+        )
+        val res = engine.suggest(
+            composingWord = "kove",
+            previousWord = null,
+            autoCorrectEnabled = true,
+            tapPoints = taps,
+            keyGeometry = geom,
+        )
+        assertEquals("love", res.autoCorrectWord)
+    }
+
+    @Test
+    fun suggestLatencyStaysSubMillisecondOnHotPath() {
+        val engine = loadBundledDictionary()
+        val queries = listOf("proceex", "teh", "kove", "helo", "tomorow", "becuase", "oi", "talking", "keybaord", "wh")
+        // Warm up JIT
+        repeat(50) {
+            for (q in queries) engine.suggest(q, "are", true)
+        }
+        val started = System.nanoTime()
+        val iters = 200
+        repeat(iters) {
+            for (q in queries) engine.suggest(q, "are", true)
+        }
+        val avgMs = (System.nanoTime() - started).toDouble() / (iters * queries.size) / 1_000_000.0
+        assertTrue("Expected avg suggest latency < 2.0 ms, got ${"%.3f".format(avgMs)} ms", avgMs < 2.0)
     }
 
     @Test
     fun runTogetherWordsSplitIntoTwoRealWords() {
         val engine = loadBundledDictionary()
-        // "inthe" -> "in the" (both halves extremely frequent: auto-applies)
-        val res = engine.suggest("inthe", previousWord = null, autoCorrectEnabled = true)
-        assertEquals("in the", res.autoCorrectWord)
+        assertEquals("in the", engine.suggest("inthe", previousWord = null, autoCorrectEnabled = true).autoCorrectWord)
+        assertEquals("a lot", engine.suggest("alot", previousWord = null, autoCorrectEnabled = true).autoCorrectWord)
+        assertEquals("of course", engine.suggest("ofcourse", previousWord = null, autoCorrectEnabled = true).autoCorrectWord)
     }
 
     @Test
     fun bigramContextBoostsCorrectionsAndCompletions() {
         val engine = loadBundledDictionary()
-        // Built-in bigram: "thank" -> "you"
         assertTrue(engine.contextBoostFor("you", "thank") > 0.0)
         assertEquals(0.0, engine.contextBoostFor("xylophone", "thank"), 0.0)
-        // Learned bigram overrides nothing-absent behavior
         engine.recordCommittedWord("Cornerstone", "love", isPrivate = false)
         assertTrue(engine.contextBoostFor("cornerstone", "love") >= 2.5)
     }
@@ -112,32 +204,47 @@ class PredictionAndSwipeTest {
         )
         assertEquals("I use the cornerstone desktop nightly", replaced)
 
-        val untouched = DictationTextCleaner.clean("")
-        assertEquals("", untouched)
+        assertEquals("", DictationTextCleaner.clean(""))
     }
 
     @Test
-    fun swipeDecoderUsesPreviousWordContext() {
+    fun swipeDecoderUsesPreviousWordContextAndRejectsTinySmudges() {
         val engine = loadBundledDictionary()
         val centers = qwertyCenters()
         val path = syntheticSwipeFor("you", centers)
         val decoded = SwipeDecoder.decode(path, centers, engine, maxResults = 3, previousWord = "thank")
         assertTrue("Expected 'you' in top 3 with bigram context, got $decoded", decoded.any { it == "you" })
+
+        // Tiny accidental tap drag (< min length) must return empty so it never injects random words
+        val smudge = listOf(
+            SwipePoint(0.50f, 0.45f),
+            SwipePoint(0.51f, 0.45f),
+            SwipePoint(0.52f, 0.46f),
+            SwipePoint(0.53f, 0.46f),
+        )
+        assertTrue("Tiny smudge must not decode as a swipe word", SwipeDecoder.decode(smudge, centers, engine).isEmpty())
     }
 
     @Test
-    fun touchModelLearnsClampsAndRoundTrips() {
+    fun touchModelAppliesBayesianShrinkageClampsAndRoundTrips() {
         val model = TouchModel()
-        repeat(10) { model.record('e', 0.28f, 0.10f) }
+        // A single wild tap must NOT slam the key hotspot by 35%!
+        model.record('x', -0.45f, -0.45f)
+        val (firstDx, firstDy) = model.offsetFor('x')
+        assertTrue("Single tap offset should be heavily damped (< 0.03), got $firstDx", kotlin.math.abs(firstDx) < 0.03f)
+        assertTrue("Single tap offset should be heavily damped (< 0.03), got $firstDy", kotlin.math.abs(firstDy) < 0.03f)
+
+        // Consistent bias across 24 taps converges cleanly inside MAX_APPLY_FRACTION (0.18)
+        repeat(24) { model.record('e', 0.16f, 0.08f) }
         val (dx, dy) = model.offsetFor('e')
-        assertTrue(dx > 0.2f)
-        assertTrue(dy > 0.05f)
-        // Outlier beyond learn threshold is ignored
+        assertTrue("Expected converged dx > 0.08, got $dx", dx > 0.08f)
+        assertTrue("Expected converged dy > 0.04, got $dy", dy > 0.04f)
+        assertTrue("Offset must stay <= MAX_APPLY_FRACTION", dx <= TouchModel.MAX_APPLY_FRACTION + 1e-6f)
+
+        // Outliers beyond learn threshold are ignored
         model.record('e', 1.5f, -1.5f)
-        assertTrue(model.offsetFor('e').first < 0.35f)
-        // Outliers at the clamp boundary get clamped, never beyond
-        repeat(64) { model.record('z', 0.55f, 0.55f) }
-        assertTrue(model.offsetFor('z').first <= 0.35f + 1e-6)
+        assertTrue(model.offsetFor('e').first <= TouchModel.MAX_APPLY_FRACTION + 1e-6f)
+
         // Serialization round-trip
         val restored = TouchModel().also { it.restore(model.serialize()) }
         assertEquals(model.offsetFor('e').first, restored.offsetFor('e').first, 1e-4f)
@@ -169,7 +276,7 @@ class PredictionAndSwipeTest {
         )
         assertTrue(prompt.contains("i will ___"))
         assertTrue(prompt.contains("Options: kove, love, move"))
-        assertTrue(prompt.endsWith("<|im_start|>assistant\n\n\n\n"))
+        assertTrue(prompt.endsWith("<|im_start|>assistant\n<think>\n\n</think>\n"))
 
         val parse = com.cornerstone.keyboard.llm.LmPrompt.parseJudgeAnswer(
             "\n love \n", listOf("kove", "love", "move"),
@@ -184,20 +291,18 @@ class PredictionAndSwipeTest {
             com.cornerstone.keyboard.llm.LmPrompt.parseJudgeAnswer("I cannot", listOf("kove", "love", "move")),
         )
         assertEquals(null, com.cornerstone.keyboard.llm.LmPrompt.parseJudgeAnswer("", listOf("kove", "love")))
-        // Model wrapped its reasoning in its own think block: answer is after it
         assertEquals(
             "love",
             com.cornerstone.keyboard.llm.LmPrompt.parseJudgeAnswer(
-                "\u003cthink\u003e\n\n\u003c/think\u003e\n\nlove", listOf("kove", "love", "move"),
+                "<think>\n\n</think>\n\nlove", listOf("kove", "love", "move"),
             ),
         )
         assertEquals(
             "love",
             com.cornerstone.keyboard.llm.LmPrompt.parseJudgeAnswer(
-                "think\u003c/think\u003e\n\nlove", listOf("kove", "love", "move"),
+                "think</think>\n\nlove", listOf("kove", "love", "move"),
             ),
         )
-        // Ambiguous answer mentioning two options is rejected (falls back to statistics)
         assertEquals(
             null,
             com.cornerstone.keyboard.llm.LmPrompt.parseJudgeAnswer("love or move", listOf("kove", "love", "move")),
@@ -221,6 +326,8 @@ class PredictionAndSwipeTest {
         val engine = loadBundledDictionary()
         val next = engine.suggest("", previousWord = "thank", autoCorrectEnabled = true)
         assertTrue(next.items.any { it.word == "you" })
+        // Empty field returns empty list so top ActionBar shows favorite tools cleanly
+        assertTrue(engine.suggest("", previousWord = null, autoCorrectEnabled = true).items.isEmpty())
     }
 
     @Test

@@ -34,6 +34,7 @@ data class KeyboardPalette(
     val actionBarBackground: Color,
     val keySurface: Color,
     val keyPressedSurface: Color,
+    val keyShadow: Color,
     val keyBorder: Color,
     val keyText: Color,
     val keyHintText: Color,
@@ -42,6 +43,8 @@ data class KeyboardPalette(
     val functionalKeyText: Color,
     val actionKeySurface: Color,
     val actionKeyText: Color,
+    val flowPillSurface: Color,
+    val flowPillText: Color,
     val accentSurface: Color,
     val onAccent: Color,
     val popupSurface: Color,
@@ -148,37 +151,45 @@ object ThemeEngine {
         val boardBg = when {
             amoled -> Color(0xFF000000)
             dark -> scheme.surfaceContainerLowest
-            else -> scheme.surfaceContainerHigh
+            else -> lerp(scheme.surfaceContainerHigh, scheme.surfaceContainerHighest, 0.35f)
         }
         val barBg = when {
-            amoled -> Color(0xFF070709)
-            dark -> scheme.surfaceContainerLow
-            else -> scheme.surfaceContainer
+            amoled -> Color(0xFF060709)
+            dark -> scheme.surfaceContainerLowest
+            else -> lerp(scheme.surfaceContainer, scheme.surfaceContainerHigh, 0.30f)
         }
         val keyBg = when {
-            amoled -> Color(0xFF15161A)
+            amoled -> Color(0xFF17191F)
             dark -> scheme.surfaceContainerHigh
             else -> scheme.surfaceContainerLowest
         }
         val keyPressed = when {
-            amoled -> lerp(keyBg, scheme.primary, 0.30f)
+            amoled -> lerp(keyBg, scheme.primary, 0.28f)
             dark -> scheme.surfaceContainerHighest
-            else -> scheme.secondaryContainer
+            else -> scheme.surfaceContainerHighest
         }
+        val keyShadow = when {
+            amoled -> Color.Black.copy(alpha = 0.70f)
+            dark -> Color.Black.copy(alpha = 0.48f)
+            else -> Color.Black.copy(alpha = 0.20f)
+        }
+        // Calm neutral-tonal modifier keys (Gboard/iOS discipline: never muddy or loud pastel)
         val funcBg = when {
             amoled -> Color(0xFF1E2028)
-            dark -> scheme.secondaryContainer
-            else -> scheme.surfaceVariant
+            dark -> scheme.surfaceContainer
+            else -> lerp(scheme.surfaceContainerHighest, scheme.surfaceVariant, 0.35f)
         }
-        val funcPressed = lerp(funcBg, scheme.primary, 0.28f)
-        val funcText = if (dark && !amoled) scheme.onSecondaryContainer else scheme.onSurface
+        val funcPressed = lerp(funcBg, scheme.primary, 0.24f)
+        val funcText = scheme.onSurface
         val keyText = scheme.onSurface
-        val hintText = scheme.onSurfaceVariant.copy(alpha = if (dark) 0.78f else 0.72f)
+        val hintText = scheme.onSurfaceVariant.copy(alpha = if (dark) 0.64f else 0.60f)
         val border = if (dark) {
-            scheme.outlineVariant.copy(alpha = if (amoled) 0.55f else 0.42f)
+            scheme.outlineVariant.copy(alpha = if (amoled) 0.42f else 0.28f)
         } else {
-            scheme.outlineVariant.copy(alpha = 0.65f)
+            scheme.outlineVariant.copy(alpha = 0.36f)
         }
+        val flowBg = if (amoled) Color(0xFF1F222C) else scheme.secondaryContainer
+        val flowFg = if (amoled) scheme.primary else scheme.onSecondaryContainer
 
         val effectiveMaterial = if (amoled) {
             scheme.copy(
@@ -198,6 +209,7 @@ object ThemeEngine {
             actionBarBackground = barBg,
             keySurface = keyBg,
             keyPressedSurface = keyPressed,
+            keyShadow = keyShadow,
             keyBorder = border,
             keyText = keyText,
             keyHintText = hintText,
@@ -206,13 +218,15 @@ object ThemeEngine {
             functionalKeyText = funcText,
             actionKeySurface = scheme.primary,
             actionKeyText = scheme.onPrimary,
+            flowPillSurface = flowBg,
+            flowPillText = flowFg,
             accentSurface = scheme.primaryContainer,
             onAccent = scheme.onPrimaryContainer,
             popupSurface = scheme.inverseSurface,
             popupText = scheme.inverseOnSurface,
-            chipSurface = if (amoled) Color(0xFF191B22) else scheme.surfaceContainerHighest,
+            chipSurface = if (amoled) Color(0xFF191B22) else scheme.surfaceContainerHigh,
             chipText = scheme.onSurface,
-            divider = scheme.outlineVariant.copy(alpha = 0.45f),
+            divider = scheme.outlineVariant.copy(alpha = if (dark) 0.38f else 0.52f),
             swipeTrail = scheme.primary,
             isDark = dark,
             sourceLabel = sourceLabel,
@@ -342,14 +356,17 @@ object ThemeEngine {
             actionBarBackground = surface,
             keySurface = keyBg,
             keyPressedSurface = Color(0xFF2A2A08),
+            keyShadow = Color.Black.copy(alpha = 0.78f),
             keyBorder = Color(0xFF333842),
             keyText = Color.White,
-            keyHintText = yellow.copy(alpha = 0.85f),
+            keyHintText = yellow.copy(alpha = 0.65f),
             functionalKeySurface = funcBg,
             functionalKeyPressedSurface = Color(0xFF33330A),
             functionalKeyText = Color.White,
             actionKeySurface = yellow,
             actionKeyText = black,
+            flowPillSurface = Color(0xFF242400),
+            flowPillText = yellow,
             accentSurface = Color(0xFF2B2B00),
             onAccent = yellow,
             popupSurface = yellow,
@@ -385,6 +402,7 @@ object ThemeEngine {
                 actionBarBackground = Color.Black,
                 keySurface = Color(0xFF0E0E0E),
                 keyPressedSurface = Color(0xFF333333),
+                keyShadow = Color.Black,
                 keyBorder = Color(0xFFB5B5B5),
                 keyText = Color.White,
                 keyHintText = Color(0xFFFFFF00),
@@ -393,6 +411,8 @@ object ThemeEngine {
                 functionalKeyText = Color.White,
                 actionKeySurface = Color(0xFFFFFF00),
                 actionKeyText = Color.Black,
+                flowPillSurface = Color(0xFF222200),
+                flowPillText = Color(0xFFFFFF00),
                 accentSurface = Color(0xFFFFFF00),
                 onAccent = Color.Black,
                 popupSurface = Color.White,
@@ -425,6 +445,7 @@ object ThemeEngine {
                 actionBarBackground = Color(0xFFF5F5F5),
                 keySurface = Color.White,
                 keyPressedSurface = Color(0xFFCCCCCC),
+                keyShadow = Color.Black.copy(alpha = 0.30f),
                 keyBorder = Color(0xFF333333),
                 keyText = Color.Black,
                 keyHintText = Color(0xFF222222),
@@ -433,6 +454,8 @@ object ThemeEngine {
                 functionalKeyText = Color.Black,
                 actionKeySurface = Color.Black,
                 actionKeyText = Color.White,
+                flowPillSurface = Color(0xFFD6D6D6),
+                flowPillText = Color.Black,
                 accentSurface = Color.Black,
                 onAccent = Color.White,
                 popupSurface = Color.Black,

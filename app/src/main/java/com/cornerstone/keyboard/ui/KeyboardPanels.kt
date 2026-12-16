@@ -222,28 +222,39 @@ fun ActionBarStrip(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(46.dp)
+            .height(44.dp)
             .background(palette.actionBarBackground)
-            .padding(horizontal = 6.dp, vertical = 4.dp),
+            .padding(horizontal = 6.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        ActionIconPill(
-            label = if (activePanel == ActivePanel.KEYBOARD) "⋮" else "⌨",
-            active = activePanel == ActivePanel.MORE_TOOLS,
-            palette = palette,
-            onClick = {
-                onTogglePanel(
-                    if (activePanel == ActivePanel.KEYBOARD) ActivePanel.MORE_TOOLS else ActivePanel.KEYBOARD
-                )
-            },
-        )
-
+        // Left: More Tools (drawn 4-square grid / keyboard icon — clean, borderless)
         Box(
             modifier = Modifier
-                .size(38.dp)
+                .size(36.dp)
                 .clip(RoundedCornerShape(10.dp))
-                .background(if (activePanel == ActivePanel.AGENT_HUB) palette.accentSurface else palette.chipSurface)
+                .background(if (activePanel == ActivePanel.MORE_TOOLS) palette.accentSurface else Color.Transparent)
+                .clickable {
+                    onTogglePanel(
+                        if (activePanel == ActivePanel.KEYBOARD) ActivePanel.MORE_TOOLS else ActivePanel.KEYBOARD
+                    )
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            val tint = if (activePanel == ActivePanel.MORE_TOOLS) palette.onAccent else palette.keyText.copy(alpha = 0.78f)
+            if (activePanel == ActivePanel.KEYBOARD) {
+                ToolsGridIcon(tint = tint, modifier = Modifier.size(18.dp))
+            } else {
+                KeyboardReturnIcon(tint = tint, modifier = Modifier.size(20.dp))
+            }
+        }
+
+        // Left-2: Agent Hub Sparkle (crisp drawn 4-point star vector)
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (activePanel == ActivePanel.AGENT_HUB) palette.accentSurface else Color.Transparent)
                 .combinedClickable(
                     onClick = {
                         onTogglePanel(
@@ -254,12 +265,8 @@ fun ActionBarStrip(
                 ),
             contentAlignment = Alignment.Center,
         ) {
-            Text(
-                text = "✦",
-                color = if (activePanel == ActivePanel.AGENT_HUB) palette.onAccent else palette.actionKeySurface,
-                fontSize = 19.sp,
-                fontWeight = FontWeight.Bold,
-            )
+            val starTint = if (activePanel == ActivePanel.AGENT_HUB) palette.onAccent else palette.actionKeySurface
+            SparkleVectorIcon(tint = starTint, modifier = Modifier.size(18.dp))
         }
 
         Box(
@@ -395,20 +402,29 @@ fun ActionBarStrip(
                             }
                         }
                         quickPaste != null && suggestions.all { !it.isExactTyped && !it.isAutoCorrect } && !isPrivateField -> {
-                            Surface(
-                                color = palette.chipSurface,
-                                shape = RoundedCornerShape(10.dp),
+                            Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { onQuickPasteClick(quickPaste) },
+                                    .height(32.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(palette.keySurface)
+                                    .border(0.6.dp, palette.divider, RoundedCornerShape(10.dp))
+                                    .clickable { onQuickPasteClick(quickPaste) }
+                                    .padding(horizontal = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
+                                ClipboardVectorIcon(
+                                    tint = palette.actionKeySurface,
+                                    modifier = Modifier.size(14.dp),
+                                )
                                 Text(
-                                    text = "📋 ${quickPaste.text.replace('\n', ' ')}",
-                                    color = palette.chipText,
+                                    text = quickPaste.text.replace('\n', ' '),
+                                    color = palette.keyText,
                                     fontSize = 13.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    modifier = Modifier.weight(1f),
                                 )
                             }
                         }
@@ -416,12 +432,22 @@ fun ActionBarStrip(
                             Text("🔒 Private mode", color = palette.keyHintText, fontSize = 12.sp)
                         }
                         settings.showSuggestions && suggestions.isNotEmpty() -> {
+                            // Gboard / iOS-style 3-slot borderless suggestion strip:
+                            // Primary/autocorrect sits in the CENTER, exact-typed on the LEFT, runner-up on the RIGHT.
+                            val ordered = orderSuggestionsCenterPrimary(suggestions)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                suggestions.forEach { item ->
+                                ordered.forEachIndexed { idx, item ->
+                                    if (idx > 0) {
+                                        Box(
+                                            modifier = Modifier
+                                                .width(1.dp)
+                                                .height(18.dp)
+                                                .background(palette.divider.copy(alpha = 0.55f)),
+                                        )
+                                    }
                                     SuggestionChip(item, palette, Modifier.weight(1f)) { onSuggestionClick(item) }
                                 }
                             }
@@ -444,17 +470,17 @@ fun ActionBarStrip(
             }
         }
 
-        // Right: Pinned Dictation Button — tap fires Wispr Flow instantly; long-press switches engine!
+        // Right: Pinned Dictation Pill — tonal capsule so it complements (never fights) the Enter key
         val isListening = dictationState is DictationUiState.Listening
         val isWispr = settings.dictationBackend == DictationBackendType.WISPR_FLOW
         Box(
             modifier = Modifier
-                .height(38.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .height(34.dp)
+                .clip(RoundedCornerShape(17.dp))
                 .background(
                     when {
                         isListening -> Color(0xFFD93025)
-                        isWispr -> palette.actionKeySurface
+                        isWispr -> palette.flowPillSurface
                         else -> palette.accentSurface
                     }
                 )
@@ -467,13 +493,13 @@ fun ActionBarStrip(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                val iconTint = if (isListening) Color.White else if (isWispr) palette.actionKeyText else palette.onAccent
+                val iconTint = if (isListening) Color.White else if (isWispr) palette.flowPillText else palette.onAccent
                 if (isListening) {
-                    Box(Modifier.size(10.dp).background(Color.White, RoundedCornerShape(2.dp)))
+                    Box(Modifier.size(9.dp).background(Color.White, RoundedCornerShape(2.dp)))
                 } else {
-                    FlowWaveformIcon(tint = iconTint, modifier = Modifier.size(width = 16.dp, height = 14.dp))
+                    FlowWaveformIcon(tint = iconTint, modifier = Modifier.size(width = 14.dp, height = 13.dp))
                 }
                 if (!isListening) {
                     Text(
@@ -485,11 +511,108 @@ fun ActionBarStrip(
                         },
                         color = iconTint,
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontWeight = FontWeight.SemiBold,
                     )
                 }
             }
         }
+    }
+}
+
+/** Places primary/autocorrect suggestion in the center slot (Gboard/iOS muscle memory). */
+private fun orderSuggestionsCenterPrimary(items: List<SuggestionItem>): List<SuggestionItem> =
+    when (items.size) {
+        3 -> listOf(items[1], items[0], items[2])
+        2 -> listOf(items[1], items[0])
+        else -> items
+    }
+
+@Composable
+private fun ToolsGridIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val gap = size.width * 0.16f
+        val cell = (size.width - gap) / 2f
+        val r = CornerRadius(cell * 0.28f, cell * 0.28f)
+        for (row in 0..1) {
+            for (col in 0..1) {
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(col * (cell + gap), row * (cell + gap)),
+                    size = Size(cell, cell),
+                    cornerRadius = r,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun KeyboardReturnIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val stroke = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.8.dp.toPx())
+        val padY = size.height * 0.16f
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(0f, padY),
+            size = Size(size.width, size.height - padY * 2f),
+            cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx()),
+            style = stroke,
+        )
+        val dotR = 1.2.dp.toPx()
+        val y1 = size.height * 0.38f
+        for (i in 0..2) {
+            val x = size.width * (0.28f + i * 0.22f)
+            drawCircle(color = tint, radius = dotR, center = Offset(x, y1))
+        }
+        drawLine(
+            color = tint,
+            start = Offset(size.width * 0.28f, size.height * 0.62f),
+            end = Offset(size.width * 0.72f, size.height * 0.62f),
+            strokeWidth = 1.8.dp.toPx(),
+            cap = androidx.compose.ui.graphics.StrokeCap.Round,
+        )
+    }
+}
+
+@Composable
+private fun SparkleVectorIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val outer = size.minDimension * 0.48f
+        val inner = outer * 0.28f
+        val path = androidx.compose.ui.graphics.Path().apply {
+            moveTo(cx, cy - outer)
+            quadraticTo(cx + inner * 0.4f, cy - inner * 0.4f, cx + outer, cy)
+            quadraticTo(cx + inner * 0.4f, cy + inner * 0.4f, cx, cy + outer)
+            quadraticTo(cx - inner * 0.4f, cy + inner * 0.4f, cx - outer, cy)
+            quadraticTo(cx - inner * 0.4f, cy - inner * 0.4f, cx, cy - outer)
+            close()
+        }
+        drawPath(path = path, color = tint)
+    }
+}
+
+@Composable
+private fun ClipboardVectorIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val sw = 1.5.dp.toPx()
+        val stroke = androidx.compose.ui.graphics.drawscope.Stroke(width = sw)
+        // Board outline
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(size.width * 0.14f, size.height * 0.16f),
+            size = Size(size.width * 0.72f, size.height * 0.78f),
+            cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
+            style = stroke,
+        )
+        // Top clip tab
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(size.width * 0.34f, size.height * 0.04f),
+            size = Size(size.width * 0.32f, size.height * 0.20f),
+            cornerRadius = CornerRadius(1.5.dp.toPx(), 1.5.dp.toPx()),
+        )
     }
 }
 
@@ -534,20 +657,27 @@ private fun SuggestionChip(
     modifier: Modifier,
     onClick: () -> Unit,
 ) {
+    // Borderless Gboard/iOS look: only the active autocorrect target gets a subtle tonal highlight;
+    // no bulky bricks and no debug-looking literal quotes around the typed word.
     Box(
         modifier = modifier
-            .height(34.dp)
-            .clip(RoundedCornerShape(9.dp))
-            .background(if (item.isAutoCorrect) palette.accentSurface else palette.chipSurface)
+            .height(32.dp)
+            .padding(horizontal = 2.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (item.isAutoCorrect) palette.accentSurface else Color.Transparent)
             .clickable(onClick = onClick)
             .padding(horizontal = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = if (item.isExactTyped && !item.isAutoCorrect) "\"${item.word}\"" else item.word,
-            color = if (item.isAutoCorrect) palette.onAccent else palette.chipText,
-            fontSize = 14.sp,
-            fontWeight = if (item.isAutoCorrect) FontWeight.Bold else FontWeight.Medium,
+            text = item.word,
+            color = when {
+                item.isAutoCorrect -> palette.onAccent
+                item.isExactTyped -> palette.keyText.copy(alpha = 0.72f)
+                else -> palette.keyText
+            },
+            fontSize = 14.5.sp,
+            fontWeight = if (item.isAutoCorrect) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )

@@ -84,8 +84,8 @@ enum class DictationBackendType(val key: String, val label: String) {
 
 data class KeyboardSettings(
     val themeMode: ThemeMode = ThemeMode.AUTO_PHONE,
-    val showKeyBorders: Boolean = true,
-    val keyCornerRadiusDp: Float = 8f,
+    val showKeyBorders: Boolean = false,
+    val keyCornerRadiusDp: Float = 7f,
     val layoutId: LayoutId = LayoutId.QWERTY,
     val activeLanguage: LanguageId = LanguageId.EN_US,
     val enabledLanguages: List<LanguageId> = listOf(LanguageId.EN_US),
@@ -98,7 +98,7 @@ data class KeyboardSettings(
     val floatingOffsetXFraction: Float = 0.5f,
     val floatingBottomLiftDp: Float = 42f,
     val hapticFeedback: Boolean = true,
-    val hapticDurationMs: Int = 12,
+    val hapticDurationMs: Int = 6,
     val soundOnKeypress: Boolean = false,
     val autoCapitalize: Boolean = true,
     val doubleSpacePeriod: Boolean = true,
@@ -108,6 +108,7 @@ data class KeyboardSettings(
     val swipeTyping: Boolean = true,
     val spacebarCursorControl: Boolean = true,
     val backspaceSwipeDelete: Boolean = true,
+    val onDeviceLmEnabled: Boolean = false,
     val incognitoMode: Boolean = false,
     val dictationBackend: DictationBackendType = DictationBackendType.WISPR_FLOW,
     val wisprCustomIntentAction: String = "",
@@ -260,6 +261,7 @@ object PrefKeys {
     val SWIPE_TYPING = booleanPreferencesKey("swipe_typing")
     val SPACEBAR_CURSOR = booleanPreferencesKey("spacebar_cursor")
     val BACKSPACE_SWIPE_DELETE = booleanPreferencesKey("backspace_swipe_delete")
+    val ON_DEVICE_LM_ENABLED = booleanPreferencesKey("on_device_lm_enabled")
     val INCOGNITO_MODE = booleanPreferencesKey("incognito_mode")
     val DICTATION_BACKEND = stringPreferencesKey("dictation_backend")
     val WISPR_CUSTOM_ACTION = stringPreferencesKey("wispr_custom_action")
@@ -280,8 +282,8 @@ object PrefKeys {
     val RECENT_EMOJIS_CSV = stringPreferencesKey("recent_emojis_csv")
     val FAVORITE_TOOLS_CSV = stringPreferencesKey("favorite_tools_csv")
     val EMOJI_SKIN_TONE = stringPreferencesKey("emoji_skin_tone")
-    val TOUCH_MODEL_JSON = stringPreferencesKey("touch_model_json")
-    val TYPING_STATS_JSON = stringPreferencesKey("typing_stats_json")
+    val TOUCH_MODEL_JSON = stringPreferencesKey("touch_model_v2_json")
+    val TYPING_STATS_JSON = stringPreferencesKey("typing_stats_v2_json")
 }
 
 class KeyboardPrefsStore(private val context: Context) {
@@ -314,8 +316,8 @@ class KeyboardPrefsStore(private val context: Context) {
 
         KeyboardSettings(
             themeMode = ThemeMode.fromKey(p[PrefKeys.THEME_MODE]),
-            showKeyBorders = p[PrefKeys.SHOW_KEY_BORDERS] ?: true,
-            keyCornerRadiusDp = (p[PrefKeys.KEY_CORNER_RADIUS_DP] ?: 8f).coerceIn(2f, 16f),
+            showKeyBorders = p[PrefKeys.SHOW_KEY_BORDERS] ?: false,
+            keyCornerRadiusDp = (p[PrefKeys.KEY_CORNER_RADIUS_DP] ?: 7f).coerceIn(2f, 16f),
             layoutId = LayoutId.fromKey(p[PrefKeys.LAYOUT_ID]),
             activeLanguage = activeLang,
             enabledLanguages = enabledLangs,
@@ -328,7 +330,7 @@ class KeyboardPrefsStore(private val context: Context) {
             floatingOffsetXFraction = (p[PrefKeys.FLOATING_OFFSET_X] ?: 0.5f).coerceIn(0f, 1f),
             floatingBottomLiftDp = (p[PrefKeys.FLOATING_BOTTOM_LIFT] ?: 42f).coerceIn(0f, 180f),
             hapticFeedback = p[PrefKeys.HAPTIC_FEEDBACK] ?: true,
-            hapticDurationMs = (p[PrefKeys.HAPTIC_DURATION_MS] ?: 12).coerceIn(1, 50),
+            hapticDurationMs = (p[PrefKeys.HAPTIC_DURATION_MS] ?: 6).coerceIn(1, 50),
             soundOnKeypress = p[PrefKeys.SOUND_ON_KEYPRESS] ?: false,
             autoCapitalize = p[PrefKeys.AUTO_CAPITALIZE] ?: true,
             doubleSpacePeriod = p[PrefKeys.DOUBLE_SPACE_PERIOD] ?: true,
@@ -338,6 +340,7 @@ class KeyboardPrefsStore(private val context: Context) {
             swipeTyping = p[PrefKeys.SWIPE_TYPING] ?: true,
             spacebarCursorControl = p[PrefKeys.SPACEBAR_CURSOR] ?: true,
             backspaceSwipeDelete = p[PrefKeys.BACKSPACE_SWIPE_DELETE] ?: true,
+            onDeviceLmEnabled = p[PrefKeys.ON_DEVICE_LM_ENABLED] ?: false,
             incognitoMode = p[PrefKeys.INCOGNITO_MODE] ?: false,
             dictationBackend = DictationBackendType.fromKey(p[PrefKeys.DICTATION_BACKEND]),
             wisprCustomIntentAction = p[PrefKeys.WISPR_CUSTOM_ACTION].orEmpty(),

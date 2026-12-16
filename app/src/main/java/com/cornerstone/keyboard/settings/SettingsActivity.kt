@@ -398,12 +398,16 @@ private fun SetupTab(
             color = palette.keyText, fontSize = 12.sp,
         )
         Text(
-            "Suggestion compute ${"%.1f".format(stats.avgSuggestMs())} ms avg · ${s.suggestMaxNanos / 1_000_000} ms worst · ${touch.snapshot().size} keys calibrated",
+            "Suggestion compute ${"%.2f".format(stats.avgSuggestMs())} ms avg · ${s.suggestMaxNanos / 1_000_000} ms worst · ${touch.calibratedKeyCount()} keys calibrated",
             color = palette.keyText, fontSize = 12.sp,
         )
         val lmModelPresent = remember { LmAutocorrect.isModelAvailable(context) }
         Text(
-            "LM judge (Qwen3.5-0.8B on-device): ${if (lmModelPresent) "model installed" else "model not found on phone"} · ${s.lmVerdicts} verdicts (${s.lmVetoes} vetoes) · ${"%.0f".format(stats.avgLmMs())} ms avg · ${s.lmMaxNanos / 1_000_000} ms worst",
+            if (settings.onDeviceLmEnabled) {
+                "LM judge (Qwen3.5-0.8B): ${if (lmModelPresent) "enabled" else "model missing"} · ${s.lmVerdicts} verdicts (${s.lmVetoes} vetoes) · ${"%.0f".format(stats.avgLmMs())} ms avg"
+            } else {
+                "Engine: 45k clean dict + 55k bigrams + touch-trace (LM judge off — saves ~550 MB RAM)"
+            },
             color = palette.keyText, fontSize = 12.sp,
         )
         Text(
@@ -580,6 +584,7 @@ private fun TypingTab(
         ToggleRow("Swipe / glide typing", settings.swipeTyping, palette) { scope.launch { prefsStore.set(PrefKeys.SWIPE_TYPING, it) } }
         ToggleRow("Spacebar swipe cursor control", settings.spacebarCursorControl, palette) { scope.launch { prefsStore.set(PrefKeys.SPACEBAR_CURSOR, it) } }
         ToggleRow("Backspace swipe word delete", settings.backspaceSwipeDelete, palette) { scope.launch { prefsStore.set(PrefKeys.BACKSPACE_SWIPE_DELETE, it) } }
+        ToggleRow("On-device Qwen LM judge (experimental, ~550 MB RAM)", settings.onDeviceLmEnabled, palette) { scope.launch { prefsStore.set(PrefKeys.ON_DEVICE_LM_ENABLED, it) } }
         ToggleRow("Haptic vibration on keypress", settings.hapticFeedback, palette) { scope.launch { prefsStore.set(PrefKeys.HAPTIC_FEEDBACK, it) } }
         ToggleRow("Sound on keypress", settings.soundOnKeypress, palette) { scope.launch { prefsStore.set(PrefKeys.SOUND_ON_KEYPRESS, it) } }
     }

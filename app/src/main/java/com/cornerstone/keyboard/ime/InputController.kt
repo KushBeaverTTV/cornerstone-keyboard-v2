@@ -144,7 +144,8 @@ class InputController(
         settings: KeyboardSettings,
         autoCorrectCandidate: String? = null,
         expansionLookup: (String) -> String? = { null },
-        onWordCommitted: (word: String) -> Unit = {},
+        retroactiveLookup: (previousWord: String, currentWord: String) -> String? = { _, _ -> null },
+        onWordCommitted: (word: String, wasAutoCorrected: Boolean) -> Unit = { _, _ -> },
         onSentenceBoundary: (beforeCursor: String) -> Unit = {},
         onAutoCorrectApplied: (word: String) -> Unit = {},
         onUndoReverted: (undo: PendingUndoReplacement) -> Unit = {},
@@ -170,6 +171,7 @@ class InputController(
                 settings = settings,
                 autoCorrectCandidate = autoCorrectCandidate,
                 expansionLookup = expansionLookup,
+                retroactiveLookup = retroactiveLookup,
                 onWordCommitted = onWordCommitted,
                 onSentenceBoundary = onSentenceBoundary,
                 onAutoCorrectApplied = onAutoCorrectApplied,
@@ -195,6 +197,7 @@ class InputController(
                 settings = settings,
                 autoCorrectCandidate = autoCorrectCandidate,
                 expansionLookup = expansionLookup,
+                retroactiveLookup = retroactiveLookup,
                 onWordCommitted = onWordCommitted,
                 onSentenceBoundary = onSentenceBoundary,
                 onAutoCorrectApplied = onAutoCorrectApplied,
@@ -456,7 +459,8 @@ class InputController(
         settings: KeyboardSettings,
         autoCorrectCandidate: String?,
         expansionLookup: (String) -> String?,
-        onWordCommitted: (String) -> Unit,
+        retroactiveLookup: (String, String) -> String?,
+        onWordCommitted: (String, Boolean) -> Unit,
         onSentenceBoundary: (String) -> Unit,
         onAutoCorrectApplied: (String) -> Unit,
     ) {
@@ -481,14 +485,25 @@ class InputController(
                     val commit = "$cased "
                     bridge.commitText(commit, 1)
                     pendingUndo = PendingUndoReplacement(commit, original, restoreComposing = true, kind = UndoKind.AUTO_CORRECT)
-                    if (!snapshot.isPrivateField) onWordCommitted(cased)
+                    if (!snapshot.isPrivateField) onWordCommitted(cased, true)
                     onAutoCorrectApplied(cased)
                     snapshot = snapshot.copy(composingWord = "")
                 }
                 else -> {
                     bridge.commitText("$original ", 1)
                     pendingUndo = null
-                    if (!snapshot.isPrivateField) onWordCommitted(original)
+                    val retroApplied = if (settings.autoCorrect && !snapshot.isPrivateField) {
+                        tryRetroactiveRepair(
+                            committedWord = original,
+                            trailingSep = " ",
+                            bridge = bridge,
+                            retroactiveLookup = retroactiveLookup,
+                            onAutoCorrectApplied = onAutoCorrectApplied,
+                        )
+                    } else {
+                        false
+                    }
+                    if (!snapshot.isPrivateField) onWordCommitted(original, retroApplied)
                     snapshot = snapshot.copy(composingWord = "")
                 }
             }
@@ -553,7 +568,8 @@ class InputController(
         settings: KeyboardSettings,
         autoCorrectCandidate: String?,
         expansionLookup: (String) -> String?,
-        onWordCommitted: (String) -> Unit,
+        retroactiveLookup: (String, String) -> String?,
+        onWordCommitted: (String, Boolean) -> Unit,
         onSentenceBoundary: (String) -> Unit,
         onAutoCorrectApplied: (String) -> Unit,
     ) {
@@ -564,7 +580,8 @@ class InputController(
             return
         }
 
-        commitComposingWithOptionalCorrection(
+        val composingBefore = snapshot.composingWord
+        val committed = commitComposingWithOptionalCorrection(
             bridge = bridge,
             settings = settings,
             autoCorrectCandidate = autoCorrectCandidate,
@@ -591,6 +608,15 @@ class InputController(
         }
 
         bridge.commitText(text, 1)
+        if (composingBefore.isNotEmpty() && committed == composingBefore && settings.autoCorrect && !snapshot.isPrivateField) {
+            tryRetroactiveRepair(
+                committedWord = committed,
+                trailingSep = text,
+                bridge = bridge,
+                retroactiveLookup = retroactiveLookup,
+                onAutoCorrectApplied = onAutoCorrectApplied,
+            )
+        }
         if (text.lastOrNull()?.let { it in SENTENCE_TERMINATORS } == true && settings.aiFixEnabled) {
             val before = bridge.getTextBeforeCursor(320)
             lastCommittedSentenceText = before
@@ -658,11 +684,11 @@ class InputController(
         settings: KeyboardSettings,
         autoCorrectCandidate: String?,
         expansionLookup: (String) -> String?,
-        onWordCommitted: (String) -> Unit,
+        onWordCommitted: (String, Boolean) -> Unit,
         onAutoCorrectApplied: (String) -> Unit = {},
-    ) {
+    ): String {
         val original = snapshot.composingWord
-        if (original.isEmpty()) return
+        if (original.isEmpty()) return ""
         val expanded = if (!snapshot.isPrivateField) expansionLookup(original) else null
         val finalWord = when {
             expanded != null -> expanded
@@ -670,10 +696,54 @@ class InputController(
                 applyCasingFromOriginal(autoCorrectCandidate, original, ShiftState.OFF)
             else -> original
         }
+        val wasAutoCorrected = finalWord != original && expanded == null
         bridge.commitText(finalWord, 1)
-        if (!snapshot.isPrivateField) onWordCommitted(finalWord)
-        if (finalWord != original && expanded == null) onAutoCorrectApplied(finalWord)
+        if (!snapshot.isPrivateField) onWordCommitted(finalWord, wasAutoCorrected)
+        if (wasAutoCorrected) onAutoCorrectApplied(finalWord)
         snapshot = snapshot.copy(composingWord = "")
+        return finalWord
+    }
+
+    /**
+     * Retroactively repairs the previous word once the following word disambiguates it
+     * (e.g., "taking about " -> "talking about "), with full 1-tap Backspace undo.
+     */
+    private fun tryRetroactiveRepair(
+        committedWord: String,
+        trailingSep: String,
+        bridge: InputBridge,
+        retroactiveLookup: (String, String) -> String?,
+        onAutoCorrectApplied: (String) -> Unit,
+    ): Boolean {
+        val suffix = committedWord + trailingSep
+        val before = bridge.getTextBeforeCursor(suffix.length + 40)
+        if (!before.endsWith(suffix)) return false
+        val beforeCur = before.dropLast(suffix.length)
+        // Previous word must be separated by a single space (same clause, not after punctuation/newline)
+        if (!beforeCur.endsWith(" ")) return false
+        val withoutSpace = beforeCur.dropLast(1)
+        val prevWord = extractTrailingWord(withoutSpace)
+        if (prevWord.length < 3 || !prevWord.all { it.isLetter() || it == '\'' }) return false
+        val startIdx = withoutSpace.length - prevWord.length
+        if (startIdx > 0 && withoutSpace[startIdx - 1] !in charArrayOf(' ', '\n', '\t', '(', '"')) return false
+
+        val replacement = retroactiveLookup(prevWord, committedWord) ?: return false
+        if (replacement.equals(prevWord, ignoreCase = true)) return false
+        val cased = applyCasingFromOriginal(replacement, prevWord, ShiftState.OFF)
+        val oldChunk = "$prevWord $suffix"
+        val newChunk = "$cased $suffix"
+        if (!before.endsWith(oldChunk)) return false
+
+        bridge.deleteSurroundingText(oldChunk.length, 0)
+        bridge.commitText(newChunk, 1)
+        pendingUndo = PendingUndoReplacement(
+            committedText = newChunk,
+            originalText = oldChunk,
+            restoreComposing = false,
+            kind = UndoKind.AUTO_CORRECT,
+        )
+        onAutoCorrectApplied(cased)
+        return true
     }
 
     private fun finishComposition(bridge: InputBridge) {

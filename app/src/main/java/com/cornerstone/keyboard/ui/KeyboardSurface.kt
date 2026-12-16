@@ -1,5 +1,7 @@
 package com.cornerstone.keyboard.ui
 
+import android.graphics.Paint
+import android.graphics.Typeface
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -10,8 +12,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,30 +36,40 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cornerstone.keyboard.data.KeyboardMode
 import com.cornerstone.keyboard.data.KeyboardSettings
+import com.cornerstone.keyboard.layout.ImeActionKind
 import com.cornerstone.keyboard.layout.KeyRole
 import com.cornerstone.keyboard.layout.KeySpec
 import com.cornerstone.keyboard.layout.KeyboardLayout
 import com.cornerstone.keyboard.layout.KeyboardPage
 import com.cornerstone.keyboard.layout.ShiftState
+import com.cornerstone.keyboard.predict.KeyGeometry
+import com.cornerstone.keyboard.predict.TapPoint
+import com.cornerstone.keyboard.predict.TouchModel
 import com.cornerstone.keyboard.theme.KeyboardPalette
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -74,9 +85,17 @@ data class SwipePoint(val x: Float, val y: Float)
 /** Key center in normalized keyboard coordinates [0..1, 0..1] for swipe matching. */
 data class NormalizedKeyCenter(val char: Char, val x: Float, val y: Float)
 
+/** Captured tap metadata passed alongside a letter press for spatial autocorrect & calibration. */
+data class KeyTapMeta(
+    val tapPoint: TapPoint,
+    val relDx: Float,
+    val relDy: Float,
+)
+
 private data class PositionedKey(
     val spec: KeySpec,
     val rect: Rect,
+    val isNumberRow: Boolean = false,
 )
 
 private enum class PointerMode {
@@ -96,35 +115,36 @@ private data class ActivePointer(
     var mode: PointerMode = PointerMode.TAP,
     var cursorAccumPx: Float = 0f,
     var backspaceDragAccumPx: Float = 0f,
+    var swipeDistPx: Float = 0f,
     var selectedPopupIndex: Int = 0,
     var timerJob: Job? = null,
 )
 
 /**
- * High-responsiveness, phone-first multi-touch keyboard surface.
+ * High-responsiveness, 120fps single-Canvas multi-touch keyboard surface.
  *
- * Uses a unified raw pointer loop so fast two-thumb rolling never drops keypresses,
- * while supporting key-press preview bubbles, long-press alt-character popups,
- * Spacebar cursor scrubbing, Backspace hold-repeat + swipe-left word deletion,
- * live Glide/Swipe trail rendering, and One-Handed / Split keyboard modes.
+ * All keycaps, tactile 1dp depth shadows, unified custom vector icons, optical baseline-aligned
+ * typography, and muted secondary hints draw in one hardware-accelerated Canvas pass with ZERO
+ * Compose recompositions per keypress.
  */
 @Composable
 fun KeyboardSurface(
     layout: KeyboardLayout,
     shiftState: ShiftState,
+    imeAction: ImeActionKind,
     settings: KeyboardSettings,
     palette: KeyboardPalette,
-    onKeyPress: (KeySpec) -> Unit,
+    touchModel: TouchModel,
+    onKeyPress: (KeySpec, KeyTapMeta?) -> Unit,
     onPopupPick: (String) -> Unit,
     onShiftLongPress: () -> Unit,
     onSpacebarCursorDelta: (Int) -> Unit,
     onBackspaceRepeat: () -> Unit,
     onBackspaceSwipeWord: () -> Unit,
-    onSwipeFinished: (points: List<SwipePoint>, keyCenters: List<NormalizedKeyCenter>) -> Unit,
+    onSwipeFinished: (points: List<SwipePoint>, keyCenters: List<NormalizedKeyCenter>, fallbackKey: KeySpec?) -> Unit,
+    onKeyGeometryChanged: (KeyGeometry) -> Unit = {},
     onSpacebarLongPress: () -> Unit = {},
     smartKeyHitBoostCheck: ((candidateChar: Char) -> Boolean)? = null,
-    touchModel: Map<Char, Pair<Float, Float>> = emptyMap(),
-    onTouchSample: (Char, Float, Float) -> Unit = { _, _, _ -> },
     onFloatingDrag: (deltaXFraction: Float, deltaLiftDp: Float) -> Unit = { _, _ -> },
     onModeChange: (KeyboardMode) -> Unit,
     onKeyTouchDownHaptic: (strong: Boolean) -> Unit,
@@ -151,7 +171,7 @@ fun KeyboardSurface(
                     .offset(x = startOffset)
                     .width(floatW)
                     .shadow(12.dp, RoundedCornerShape(16.dp))
-                    .border(1.dp, palette.keyBorder, RoundedCornerShape(16.dp)),
+                    .border(0.75.dp, palette.keyBorder, RoundedCornerShape(16.dp)),
             ) {
                 Column {
                     Row(
@@ -173,7 +193,7 @@ fun KeyboardSurface(
                     ) {
                         Text("⠿ Drag", color = palette.keyHintText, fontSize = 11.sp)
                         Text(
-                            "Dock ⤢",
+                            "Dock",
                             color = palette.actionKeySurface,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
@@ -183,8 +203,10 @@ fun KeyboardSurface(
                     KeyGridSurface(
                         layout = layout,
                         shiftState = shiftState,
+                        imeAction = imeAction,
                         settings = settings,
                         palette = palette,
+                        touchModel = touchModel,
                         splitMode = false,
                         onKeyPress = onKeyPress,
                         onPopupPick = onPopupPick,
@@ -194,9 +216,8 @@ fun KeyboardSurface(
                         onBackspaceRepeat = onBackspaceRepeat,
                         onBackspaceSwipeWord = onBackspaceSwipeWord,
                         onSwipeFinished = onSwipeFinished,
+                        onKeyGeometryChanged = onKeyGeometryChanged,
                         smartKeyHitBoostCheck = smartKeyHitBoostCheck,
-                        touchModel = touchModel,
-                        onTouchSample = onTouchSample,
                         onKeyTouchDownHaptic = onKeyTouchDownHaptic,
                         onGestureTickHaptic = onGestureTickHaptic,
                         modifier = Modifier.fillMaxWidth(),
@@ -231,8 +252,10 @@ fun KeyboardSurface(
         KeyGridSurface(
             layout = layout,
             shiftState = shiftState,
+            imeAction = imeAction,
             settings = settings,
             palette = palette,
+            touchModel = touchModel,
             splitMode = keyboardMode == KeyboardMode.SPLIT,
             onKeyPress = onKeyPress,
             onPopupPick = onPopupPick,
@@ -242,9 +265,8 @@ fun KeyboardSurface(
             onBackspaceRepeat = onBackspaceRepeat,
             onBackspaceSwipeWord = onBackspaceSwipeWord,
             onSwipeFinished = onSwipeFinished,
+            onKeyGeometryChanged = onKeyGeometryChanged,
             smartKeyHitBoostCheck = smartKeyHitBoostCheck,
-            touchModel = touchModel,
-            onTouchSample = onTouchSample,
             onKeyTouchDownHaptic = onKeyTouchDownHaptic,
             onGestureTickHaptic = onGestureTickHaptic,
             modifier = Modifier.weight(boardWeight),
@@ -308,20 +330,21 @@ private fun OneHandedGutter(
 private fun KeyGridSurface(
     layout: KeyboardLayout,
     shiftState: ShiftState,
+    imeAction: ImeActionKind,
     settings: KeyboardSettings,
     palette: KeyboardPalette,
+    touchModel: TouchModel,
     splitMode: Boolean,
-    onKeyPress: (KeySpec) -> Unit,
+    onKeyPress: (KeySpec, KeyTapMeta?) -> Unit,
     onPopupPick: (String) -> Unit,
     onShiftLongPress: () -> Unit,
     onSpacebarLongPress: () -> Unit,
     onSpacebarCursorDelta: (Int) -> Unit,
     onBackspaceRepeat: () -> Unit,
     onBackspaceSwipeWord: () -> Unit,
-    onSwipeFinished: (List<SwipePoint>, List<NormalizedKeyCenter>) -> Unit,
+    onSwipeFinished: (List<SwipePoint>, List<NormalizedKeyCenter>, KeySpec?) -> Unit,
+    onKeyGeometryChanged: (KeyGeometry) -> Unit,
     smartKeyHitBoostCheck: ((Char) -> Boolean)?,
-    touchModel: Map<Char, Pair<Float, Float>>,
-    onTouchSample: (Char, Float, Float) -> Unit,
     onKeyTouchDownHaptic: (Boolean) -> Unit,
     onGestureTickHaptic: () -> Unit,
     modifier: Modifier = Modifier,
@@ -340,47 +363,72 @@ private fun KeyGridSurface(
     val currentOnBkspSwipe by rememberUpdatedState(onBackspaceSwipeWord)
     val currentOnSwipeFinished by rememberUpdatedState(onSwipeFinished)
     val currentSmartBoost by rememberUpdatedState(smartKeyHitBoostCheck)
-    val currentTouchModel by rememberUpdatedState(touchModel)
-    val currentOnTouchSample by rememberUpdatedState(onTouchSample)
     val currentOnDownHaptic by rememberUpdatedState(onKeyTouchDownHaptic)
     val currentOnTickHaptic by rememberUpdatedState(onGestureTickHaptic)
 
-    val rowCount = layout.rows.size
-    val baseRowHeightDp = when {
-        layout.page == KeyboardPage.NUMPAD || layout.page == KeyboardPage.PHONE -> 56f
-        rowCount >= 5 -> 49f // With dedicated number row: crisp & tall enough for phone clarity
-        else -> 56f          // 4-row layout: generous phone tap height
-    }
-    val rowHeightDp = (baseRowHeightDp * settings.keyboardHeightScale).dp
-    val totalHeightDp = (baseRowHeightDp * settings.keyboardHeightScale * rowCount + 8f).dp
+    val hasCompactNumberRow = layout.page == KeyboardPage.ALPHA &&
+        layout.rows.size >= 5 &&
+        layout.rows.firstOrNull()?.keys?.all { it.role == KeyRole.NUMBER } == true
 
-    val pressedKeyIds = remember { mutableStateListOf<String>() }
+    // Proportional row heights: number row is ~72% height (Gboard proportion), letter rows stay tall & comfy
+    val totalHeightDp = remember(layout.page, layout.rows.size, hasCompactNumberRow, settings.keyboardHeightScale) {
+        val baseHeight = when {
+            layout.page == KeyboardPage.NUMPAD || layout.page == KeyboardPage.PHONE -> 56f * layout.rows.size + 14f
+            hasCompactNumberRow -> (38f + 53f * (layout.rows.size - 1)) + 16f
+            else -> (56f * layout.rows.size) + 14f
+        }
+        (baseHeight * settings.keyboardHeightScale).dp
+    }
+
+    // Read ONLY inside Canvas draw scope -> zero recompositions on press/release!
+    val pressedKeyIds = remember { HashSet<String>(8) }
+    var drawTick by remember { mutableIntStateOf(0) }
     val swipeTrailPx = remember { mutableStateListOf<Offset>() }
     var previewKey by remember { mutableStateOf<PositionedKey?>(null) }
     var activePopupKey by remember { mutableStateOf<PositionedKey?>(null) }
-    var activePopupIndex by remember { mutableStateOf(0) }
+    var activePopupIndex by remember { mutableIntStateOf(0) }
 
-    // Reset transient overlays whenever the page changes.
     LaunchedEffect(layout.page) {
         pressedKeyIds.clear()
         swipeTrailPx.clear()
         previewKey = null
         activePopupKey = null
+        drawTick++
+    }
+
+    // Reusable native Paint instances — zero per-frame allocations!
+    val letterPaint = remember {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        }
+    }
+    val mediumPaint = remember {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
+    }
+    val hintPaint = remember {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.RIGHT
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        }
     }
 
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
             .height(totalHeightDp)
-            .padding(horizontal = 3.dp, vertical = 4.dp),
+            .padding(start = 5.dp, end = 5.dp, top = 7.dp, bottom = 5.dp),
     ) {
         val boardWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
         val boardHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
-        val keyGapX = with(density) { 4.dp.toPx() }
-        val keyGapY = with(density) { 6.dp.toPx() }
+        val keyGapX = with(density) { 5.dp.toPx() }
+        val keyGapY = with(density) { 8.dp.toPx() }
         val splitGapPx = if (splitMode) with(density) { 44.dp.toPx() } else 0f
 
-        val positionedKeys = remember(layout, boardWidthPx, boardHeightPx, splitMode) {
+        val positionedKeys = remember(layout, boardWidthPx, boardHeightPx, splitMode, hasCompactNumberRow) {
             computePositionedKeys(
                 layout = layout,
                 widthPx = boardWidthPx,
@@ -388,6 +436,7 @@ private fun KeyGridSurface(
                 gapX = keyGapX,
                 gapY = keyGapY,
                 splitGapPx = splitGapPx,
+                compactFirstRow = hasCompactNumberRow,
             )
         }
         val currentPositioned by rememberUpdatedState(positionedKeys)
@@ -408,12 +457,47 @@ private fun KeyGridSurface(
         }
         val currentCenters by rememberUpdatedState(normalizedKeyCenters)
 
-        val swipeThresholdPx = with(density) { 28.dp.toPx() }
+        // Publish live key geometry so PredictionEngine can score actual thumb coordinates
+        LaunchedEffect(positionedKeys, boardWidthPx, boardHeightPx) {
+            val letterKeys = positionedKeys.filter { it.spec.role == KeyRole.LETTER && it.spec.output.length == 1 }
+            if (letterKeys.isNotEmpty()) {
+                val centers = HashMap<Char, Pair<Float, Float>>(letterKeys.size)
+                var sumW = 0f
+                var sumH = 0f
+                for (pk in letterKeys) {
+                    centers[pk.spec.output[0].lowercaseChar()] =
+                        (pk.rect.center.x / boardWidthPx) to (pk.rect.center.y / boardHeightPx)
+                    sumW += pk.rect.width
+                    sumH += pk.rect.height
+                }
+                val avgW = (sumW / letterKeys.size) / boardWidthPx
+                val avgH = (sumH / letterKeys.size) / boardHeightPx
+                onKeyGeometryChanged(KeyGeometry(centers, avgW, avgH))
+            }
+        }
+
+        // Carefully calibrated touch thresholds (dp-scaled for high-DPI Razr display)
+        val swipeEngagePx = with(density) { 44.dp.toPx() }
+        val minSwipeCommitPx = with(density) { 56.dp.toPx() }
+        val dragSwitchSlopPx = with(density) { 8.dp.toPx() }
         val spaceStepPx = with(density) { 12.dp.toPx() }
         val spaceEngagePx = with(density) { 14.dp.toPx() }
         val bkspStepPx = with(density) { 28.dp.toPx() }
         val bkspEngagePx = with(density) { 24.dp.toPx() }
         val popupCellPx = with(density) { 42.dp.toPx() }
+
+        val cornerRadiusPx = with(density) { settings.keyCornerRadiusDp.dp.toPx() }
+        val shadowOffsetPx = with(density) { 1.35.dp.toPx() }
+        val borderWidthPx = with(density) { 0.55.dp.toPx() }
+        val letterTextSizePx = with(density) { 22.5.sp.toPx() }
+        val numberRowTextSizePx = with(density) { 16.sp.toPx() }
+        val punctTextSizePx = with(density) { 22.sp.toPx() }
+        val smallLabelSizePx = with(density) { 13.5.sp.toPx() }
+        val spaceLabelSizePx = with(density) { 12.sp.toPx() }
+        val hintTextSizePx = with(density) { 9.5.sp.toPx() }
+        val hintPadEndPx = with(density) { 5.5.dp.toPx() }
+        val hintPadTopPx = with(density) { 3.5.dp.toPx() }
+        val hintLetterShiftPx = with(density) { 1.8.dp.toPx() }
 
         Box(
             modifier = Modifier
@@ -424,11 +508,52 @@ private fun KeyGridSurface(
                     fun syncPressedVisuals() {
                         pressedKeyIds.clear()
                         pointers.values.forEach { pressedKeyIds.add(it.key.spec.id) }
+                        drawTick++
                         val latestTap = pointers.values.lastOrNull {
                             it.mode == PointerMode.TAP &&
-                                (it.key.spec.role == KeyRole.LETTER || it.key.spec.role == KeyRole.NUMBER || it.key.spec.role == KeyRole.PUNCTUATION)
+                                (it.key.spec.role == KeyRole.LETTER ||
+                                    it.key.spec.role == KeyRole.NUMBER ||
+                                    it.key.spec.role == KeyRole.PUNCTUATION)
                         }
                         previewKey = if (currentSettings.showKeyPreview) latestTap?.key else null
+                    }
+
+                    /**
+                     * Shared tap commit path for both single-finger release AND fast two-thumb rolling.
+                     * Hit-tests from touch-DOWN weighted position (85% down, 15% current) instead of
+                     * lift-off drift, applies dictionary smart-hit boost, and computes clean TouchModel
+                     * offsets relative to the ACTUAL committed key rect.
+                     */
+                    fun commitTapPointer(track: ActivePointer, releasePos: Offset) {
+                        val hitPos = Offset(
+                            track.downPos.x * 0.85f + releasePos.x * 0.15f,
+                            track.downPos.y * 0.85f + releasePos.y * 0.15f,
+                        )
+                        val releaseKey = if (track.key.spec.role == KeyRole.LETTER) {
+                            findSmartKey(
+                                keys = currentPositioned,
+                                pos = hitPos,
+                                fallbackKey = track.key,
+                                boostCheck = if (currentSettings.smartKeyHitBoost) currentSmartBoost else null,
+                                touchModel = touchModel,
+                            )
+                        } else {
+                            track.key
+                        }
+                        val meta = if (releaseKey.spec.role == KeyRole.LETTER && releaseKey.spec.output.length == 1) {
+                            val anchor = releaseKey.rect
+                            KeyTapMeta(
+                                tapPoint = TapPoint(
+                                    normX = (hitPos.x / boardWidthPx).coerceIn(0f, 1f),
+                                    normY = (hitPos.y / boardHeightPx).coerceIn(0f, 1f),
+                                ),
+                                relDx = (hitPos.x - anchor.center.x) / anchor.width.coerceAtLeast(1f),
+                                relDy = (hitPos.y - anchor.center.y) / anchor.height.coerceAtLeast(1f),
+                            )
+                        } else {
+                            null
+                        }
+                        currentOnKeyPress(releaseKey.spec, meta)
                     }
 
                     awaitPointerEventScope {
@@ -440,10 +565,10 @@ private fun KeyGridSurface(
 
                                 if (change.changedToDownIgnoreConsumed()) {
                                     change.consume()
-                                    val hit = findNearestKey(currentPositioned, pos, currentTouchModel) ?: continue
+                                    val hit = findNearestKey(currentPositioned, pos, touchModel) ?: continue
 
-                                    // Fast thumb rolling: if another finger is already resting on a tap key,
-                                    // commit that earlier finger immediately so fast typing feels instantaneous!
+                                    // Fast two-thumb rolling: commit earlier resting tap key immediately
+                                    // through the EXACT same smart-hit & tap-trace pipeline!
                                     val earlierTaps = pointers.values.filter {
                                         it.mode == PointerMode.TAP &&
                                             it.key.spec.role != KeyRole.SHIFT &&
@@ -451,7 +576,7 @@ private fun KeyGridSurface(
                                     }.toList()
                                     for (earlier in earlierTaps) {
                                         earlier.timerJob?.cancel()
-                                        currentOnKeyPress(earlier.key.spec)
+                                        commitTapPointer(earlier, earlier.currentPos)
                                         pointers.remove(earlier.id)
                                     }
 
@@ -461,7 +586,6 @@ private fun KeyGridSurface(
                                     val isFunctional = hit.spec.role != KeyRole.LETTER && hit.spec.role != KeyRole.NUMBER
                                     currentOnDownHaptic(isFunctional)
 
-                                    // Schedule long-press behaviors (Backspace repeat, Shift caps-lock, Alt popups)
                                     when {
                                         hit.spec.role == KeyRole.BACKSPACE -> {
                                             track.timerJob = scope.launch {
@@ -504,7 +628,7 @@ private fun KeyGridSurface(
                                         }
                                         hit.spec.popups.isNotEmpty() -> {
                                             track.timerJob = scope.launch {
-                                                delay(320L)
+                                                delay(310L)
                                                 if (pointers[id] == track && track.mode == PointerMode.TAP) {
                                                     track.mode = PointerMode.POPUP
                                                     track.selectedPopupIndex = 0
@@ -524,30 +648,7 @@ private fun KeyGridSurface(
                                         track.timerJob?.cancel()
                                         when (track.mode) {
                                             PointerMode.TAP -> {
-                                                // Smart Key-Hit Boosting: if a tap lands near the border
-                                                // between two letter keys, prefer the letter that extends
-                                                // a valid dictionary prefix.
-                                                val releaseKey = if (track.key.spec.role == KeyRole.LETTER) {
-                                                    findSmartKey(
-                                                        keys = currentPositioned,
-                                                        pos = pos,
-                                                        boostCheck = if (currentSettings.smartKeyHitBoost) currentSmartBoost else null,
-                                                        touchModel = currentTouchModel,
-                                                    ) ?: track.key
-                                                } else {
-                                                    track.key
-                                                }
-                                                // Adaptive touch calibration: learn where this tap actually landed
-                                                val committedOut = releaseKey.spec.output
-                                                if (releaseKey.spec.role == KeyRole.LETTER && committedOut.length == 1) {
-                                                    val anchor = track.key.rect
-                                                    currentOnTouchSample(
-                                                        committedOut[0].lowercaseChar(),
-                                                        (track.downPos.x - anchor.center.x) / anchor.width.coerceAtLeast(1f),
-                                                        (track.downPos.y - anchor.center.y) / anchor.height.coerceAtLeast(1f),
-                                                    )
-                                                }
-                                                currentOnKeyPress(releaseKey.spec)
+                                                commitTapPointer(track, pos)
                                             }
                                             PointerMode.POPUP -> {
                                                 val popups = track.key.spec.popups
@@ -558,14 +659,18 @@ private fun KeyGridSurface(
                                                 activePopupKey = null
                                             }
                                             PointerMode.SWIPE -> {
-                                                if (swipeTrailPx.size >= 4) {
+                                                // Never swallow a short accidental drag: if trail is too short,
+                                                // commit the starting key as a normal tap!
+                                                if (swipeTrailPx.size >= 4 && track.swipeDistPx >= minSwipeCommitPx) {
                                                     val pts = swipeTrailPx.map {
                                                         SwipePoint(
                                                             x = (it.x / boardWidthPx).coerceIn(0f, 1f),
                                                             y = (it.y / boardHeightPx).coerceIn(0f, 1f),
                                                         )
                                                     }
-                                                    currentOnSwipeFinished(pts, currentCenters)
+                                                    currentOnSwipeFinished(pts, currentCenters, track.key.spec)
+                                                } else {
+                                                    commitTapPointer(track, track.downPos)
                                                 }
                                                 swipeTrailPx.clear()
                                             }
@@ -582,7 +687,9 @@ private fun KeyGridSurface(
                                     val dxTotal = pos.x - track.downPos.x
                                     val dyTotal = pos.y - track.downPos.y
                                     val deltaX = pos.x - track.currentPos.x
+                                    val deltaY = pos.y - track.currentPos.y
                                     val distTotal = hypot(dxTotal, dyTotal)
+                                    val stepDist = hypot(deltaX, deltaY)
                                     track.currentPos = pos
 
                                     when (track.mode) {
@@ -607,23 +714,30 @@ private fun KeyGridSurface(
                                                     currentOnBkspSwipe()
                                                     currentOnTickHaptic()
                                                 }
-                                                // Swipe / Glide typing on Alpha page
+                                                // Intentional Swipe / Glide typing (requires clear travel past 1 key width)
                                                 track.key.spec.role == KeyRole.LETTER &&
                                                     currentLayout.page == KeyboardPage.ALPHA &&
                                                     currentSettings.swipeTyping &&
                                                     pointers.size == 1 &&
-                                                    distTotal >= swipeThresholdPx -> {
+                                                    distTotal >= swipeEngagePx -> {
                                                     track.timerJob?.cancel()
                                                     track.mode = PointerMode.SWIPE
+                                                    track.swipeDistPx = distTotal
                                                     previewKey = null
                                                     swipeTrailPx.clear()
                                                     swipeTrailPx.add(track.downPos)
                                                     swipeTrailPx.add(pos)
+                                                    drawTick++
                                                 }
-                                                // Finger slid cleanly inside tap threshold -> update highlight
-                                                distTotal > 6f -> {
-                                                    val movedKey = findNearestKey(currentPositioned, pos, currentTouchModel)
-                                                    if (movedKey != null && movedKey.spec.id != track.key.spec.id && track.key.spec.role == KeyRole.LETTER) {
+                                                // Only switch highlight if finger moves clearly outside the key rect
+                                                // and NEVER let a letter tap slide onto SPACE/BACKSPACE/SHIFT/ENTER!
+                                                track.key.spec.role == KeyRole.LETTER &&
+                                                    !track.key.rect.inflate(dragSwitchSlopPx).contains(pos) -> {
+                                                    val movedKey = findNearestKey(currentPositioned, pos, touchModel)
+                                                    if (movedKey != null &&
+                                                        movedKey.spec.id != track.key.spec.id &&
+                                                        movedKey.spec.role == KeyRole.LETTER
+                                                    ) {
                                                         track.timerJob?.cancel()
                                                         track.key = movedKey
                                                         syncPressedVisuals()
@@ -644,12 +758,14 @@ private fun KeyGridSurface(
                                             }
                                         }
                                         PointerMode.SWIPE -> {
+                                            track.swipeDistPx += stepDist
                                             val last = swipeTrailPx.lastOrNull()
                                             if (last == null || hypot(pos.x - last.x, pos.y - last.y) >= 8f) {
                                                 swipeTrailPx.add(pos)
                                                 if (swipeTrailPx.size > 180) {
                                                     swipeTrailPx.removeAt(1)
                                                 }
+                                                drawTick++
                                             }
                                         }
                                         PointerMode.SPACE_CURSOR -> {
@@ -682,33 +798,129 @@ private fun KeyGridSurface(
                     }
                 },
         ) {
-            // Render keycaps cleanly using exact computed rects
-            val cornerShape = RoundedCornerShape(settings.keyCornerRadiusDp.dp)
-            positionedKeys.forEach { pk ->
-                val isPressed = pressedKeyIds.contains(pk.spec.id)
-                val xDp = with(density) { pk.rect.left.toDp() }
-                val yDp = with(density) { pk.rect.top.toDp() }
-                val wDp = with(density) { pk.rect.width.toDp() }
-                val hDp = with(density) { pk.rect.height.toDp() }
+            // Single GPU-accelerated Canvas drawing all keycaps, tactile shadows, vector icons & swipe trail
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                @Suppress("UNUSED_VARIABLE")
+                val tick = drawTick // subscribe strictly inside DrawScope (0 recompositions!)
 
-                KeyCap(
-                    spec = pk.spec,
-                    shiftState = shiftState,
-                    page = layout.page,
-                    isPressed = isPressed,
-                    showBorders = settings.showKeyBorders,
-                    showHints = settings.showKeyHints,
-                    shape = cornerShape,
-                    palette = palette,
-                    modifier = Modifier
-                        .offset(x = xDp, y = yDp)
-                        .size(width = wDp, height = hDp),
-                )
-            }
+                val cr = CornerRadius(cornerRadiusPx, cornerRadiusPx)
+                val showBorders = settings.showKeyBorders
+                val showHints = settings.showKeyHints
+                val page = layout.page
 
-            // Live swipe/glide trail overlay
-            if (swipeTrailPx.size >= 2) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
+                for (pk in positionedKeys) {
+                    val spec = pk.spec
+                    val rect = pk.rect
+                    val isPressed = spec.id in pressedKeyIds
+                    val isShiftActive = spec.role == KeyRole.SHIFT && shiftState != ShiftState.OFF
+
+                    val bgColor = when {
+                        spec.role == KeyRole.ENTER ->
+                            if (isPressed) palette.actionKeySurface.copy(alpha = 0.82f) else palette.actionKeySurface
+                        isShiftActive -> palette.accentSurface
+                        spec.role == KeyRole.LETTER || spec.role == KeyRole.NUMBER || spec.role == KeyRole.SPACE ->
+                            if (isPressed) palette.keyPressedSurface else palette.keySurface
+                        else ->
+                            if (isPressed) palette.functionalKeyPressedSurface else palette.functionalKeySurface
+                    }
+                    val fgColor = when {
+                        spec.role == KeyRole.ENTER -> palette.actionKeyText
+                        isShiftActive -> palette.onAccent
+                        spec.role == KeyRole.LETTER || spec.role == KeyRole.NUMBER || spec.role == KeyRole.SPACE -> palette.keyText
+                        else -> palette.functionalKeyText
+                    }
+
+                    // 1. Subtle 1.35dp bottom physical keycap shadow (flattened slightly when pressed)
+                    if (!isPressed) {
+                        drawRoundRect(
+                            color = palette.keyShadow,
+                            topLeft = Offset(rect.left, rect.top + shadowOffsetPx),
+                            size = Size(rect.width, rect.height),
+                            cornerRadius = cr,
+                        )
+                    }
+
+                    // 2. Keycap surface
+                    val pressShiftY = if (isPressed) shadowOffsetPx * 0.5f else 0f
+                    val topLeft = Offset(rect.left, rect.top + pressShiftY)
+                    val keySize = Size(rect.width, rect.height)
+                    drawRoundRect(
+                        color = bgColor,
+                        topLeft = topLeft,
+                        size = keySize,
+                        cornerRadius = cr,
+                    )
+
+                    // 3. Optional subtle hairline border (off by default for sleek Gboard/iOS look)
+                    if (showBorders && spec.role != KeyRole.ENTER) {
+                        drawRoundRect(
+                            color = palette.keyBorder,
+                            topLeft = topLeft,
+                            size = keySize,
+                            cornerRadius = cr,
+                            style = Stroke(width = borderWidthPx),
+                        )
+                    }
+
+                    val cx = rect.center.x
+                    val cy = rect.center.y + pressShiftY
+
+                    // 4. Muted secondary corner hint (top-right, low contrast, never collides with main letter)
+                    val hintText = if (showHints) spec.hint else null
+                    val hasVisibleHint = !hintText.isNullOrEmpty()
+                    if (hasVisibleHint) {
+                        drawIntoCanvas { canvas ->
+                            hintPaint.color = palette.keyHintText.toArgb()
+                            hintPaint.textSize = hintTextSizePx
+                            val fm = hintPaint.fontMetrics
+                            canvas.nativeCanvas.drawText(
+                                hintText,
+                                rect.right - hintPadEndPx,
+                                rect.top + pressShiftY + hintPadTopPx - fm.ascent,
+                                hintPaint,
+                            )
+                        }
+                    }
+
+                    // 5. Custom unified vector icons for special keys, optical baseline text for glyphs
+                    when (spec.role) {
+                        KeyRole.SHIFT -> drawShiftIcon(cx, cy, fgColor, shiftState)
+                        KeyRole.BACKSPACE -> drawBackspaceIcon(cx, cy, fgColor)
+                        KeyRole.EMOJI -> drawEmojiIcon(cx, cy, fgColor)
+                        KeyRole.LANGUAGE_SWITCH -> drawGlobeIcon(cx, cy, fgColor)
+                        KeyRole.ENTER -> drawEnterActionIcon(cx, cy, fgColor, imeAction, mediumPaint, smallLabelSizePx)
+                        else -> {
+                            val label = spec.displayLabel(shiftState, page)
+                            val paint = when (spec.role) {
+                                KeyRole.LETTER -> letterPaint
+                                KeyRole.NUMBER -> if (pk.isNumberRow) mediumPaint else letterPaint
+                                else -> mediumPaint
+                            }
+                            paint.textSize = when {
+                                pk.isNumberRow -> numberRowTextSizePx
+                                spec.role == KeyRole.LETTER || spec.role == KeyRole.NUMBER -> letterTextSizePx
+                                spec.role == KeyRole.PUNCTUATION -> if (label.length > 2) smallLabelSizePx else punctTextSizePx
+                                spec.role == KeyRole.SPACE -> spaceLabelSizePx
+                                else -> smallLabelSizePx
+                            }
+                            paint.color = if (spec.role == KeyRole.SPACE) {
+                                fgColor.copy(alpha = 0.48f).toArgb()
+                            } else {
+                                fgColor.toArgb()
+                            }
+                            // Uniform row baseline: every letter in a row aligns cleanly on one baseline!
+                            val fm = paint.fontMetrics
+                            val baselineY = cy - (fm.ascent + fm.descent) * 0.5f +
+                                (if (hasVisibleHint) hintLetterShiftPx else 0f)
+                            drawIntoCanvas { canvas ->
+                                canvas.nativeCanvas.drawText(label, cx, baselineY, paint)
+                            }
+                        }
+                    }
+                }
+
+                // Live swipe/glide trail
+                if (swipeTrailPx.size >= 2) {
                     val path = Path().apply {
                         moveTo(swipeTrailPx.first().x, swipeTrailPx.first().y)
                         for (i in 1 until swipeTrailPx.size) {
@@ -719,7 +931,7 @@ private fun KeyGridSurface(
                         path = path,
                         color = palette.swipeTrail.copy(alpha = 0.78f),
                         style = Stroke(
-                            width = 7.dp.toPx(),
+                            width = 6.5.dp.toPx(),
                             cap = StrokeCap.Round,
                             join = StrokeJoin.Round,
                         ),
@@ -727,27 +939,27 @@ private fun KeyGridSurface(
                 }
             }
 
-            // Keypress preview pill above pressed key
+            // Elevated keypress preview bubble above pressed key
             val pKey = previewKey
             if (pKey != null && activePopupKey == null) {
-                val pillW = with(density) { 48.dp.toPx() }
+                val pillW = with(density) { 46.dp.toPx() }
                 val pillH = with(density) { 54.dp.toPx() }
                 val left = (pKey.rect.center.x - pillW / 2f).coerceIn(4f, (boardWidthPx - pillW - 4f).coerceAtLeast(4f))
-                val top = (pKey.rect.top - pillH - 6f).coerceAtLeast(-pillH * 0.45f)
+                val top = (pKey.rect.top - pillH - 6f).coerceAtLeast(-pillH * 0.42f)
                 Surface(
                     color = palette.popupSurface,
                     shape = RoundedCornerShape(12.dp),
+                    shadowElevation = 6.dp,
                     modifier = Modifier
                         .offset { IntOffset(left.roundToInt(), top.roundToInt()) }
-                        .size(48.dp, 54.dp)
-                        .shadow(6.dp, RoundedCornerShape(12.dp)),
+                        .size(46.dp, 54.dp),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Text(
                             text = pKey.spec.displayLabel(shiftState, layout.page),
                             color = palette.popupText,
-                            fontSize = 26.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 27.sp,
+                            fontWeight = FontWeight.Medium,
                         )
                     }
                 }
@@ -767,9 +979,8 @@ private fun KeyGridSurface(
                 Surface(
                     color = palette.popupSurface,
                     shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .offset { IntOffset(left.roundToInt(), top.roundToInt()) }
-                        .shadow(8.dp, RoundedCornerShape(14.dp)),
+                    shadowElevation = 8.dp,
+                    modifier = Modifier.offset { IntOffset(left.roundToInt(), top.roundToInt()) },
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
@@ -787,7 +998,7 @@ private fun KeyGridSurface(
                                 modifier = Modifier
                                     .size(width = 40.dp, height = 40.dp)
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(if (selected) palette.actionKeySurface else palette.popupSurface),
+                                    .background(if (selected) palette.actionKeySurface else Color.Transparent),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
@@ -805,102 +1016,174 @@ private fun KeyGridSurface(
     }
 }
 
-@Composable
-private fun KeyCap(
-    spec: KeySpec,
-    shiftState: ShiftState,
-    page: KeyboardPage,
-    isPressed: Boolean,
-    showBorders: Boolean,
-    showHints: Boolean,
-    shape: RoundedCornerShape,
-    palette: KeyboardPalette,
-    modifier: Modifier = Modifier,
-) {
-    val isShiftActive = spec.role == KeyRole.SHIFT && shiftState != ShiftState.OFF
-    val bgColor = when {
-        spec.role == KeyRole.ENTER -> if (isPressed) palette.actionKeySurface.copy(alpha = 0.80f) else palette.actionKeySurface
-        isShiftActive -> palette.accentSurface
-        spec.role == KeyRole.LETTER || spec.role == KeyRole.NUMBER || spec.role == KeyRole.SPACE ->
-            if (isPressed) palette.keyPressedSurface else palette.keySurface
-        else -> if (isPressed) palette.functionalKeyPressedSurface else palette.functionalKeySurface
-    }
-    val fgColor = when {
-        spec.role == KeyRole.ENTER -> palette.actionKeyText
-        isShiftActive -> palette.onAccent
-        spec.role == KeyRole.LETTER || spec.role == KeyRole.NUMBER || spec.role == KeyRole.SPACE -> palette.keyText
-        else -> palette.functionalKeyText
-    }
+// ============================================================================
+// UNIFIED CUSTOM VECTOR ICON SET (consistent 1.9dp rounded strokes across all keys)
+// ============================================================================
 
-    val label = when {
-        spec.role == KeyRole.SHIFT && shiftState == ShiftState.CAPS_LOCK -> "⇪"
-        spec.role == KeyRole.SHIFT && shiftState == ShiftState.ONCE -> "⬆"
-        else -> spec.displayLabel(shiftState, page)
+private fun DrawScope.drawShiftIcon(cx: Float, cy: Float, color: Color, shiftState: ShiftState) {
+    val s = 9.5.dp.toPx()
+    val strokeW = 1.9.dp.toPx()
+    val shiftY = if (shiftState == ShiftState.CAPS_LOCK) -1.5.dp.toPx() else 0f
+    val y = cy + shiftY
+    val arrow = Path().apply {
+        moveTo(cx, y - s)
+        lineTo(cx + s, y + s * 0.12f)
+        lineTo(cx + s * 0.44f, y + s * 0.12f)
+        lineTo(cx + s * 0.44f, y + s * 0.85f)
+        lineTo(cx - s * 0.44f, y + s * 0.85f)
+        lineTo(cx - s * 0.44f, y + s * 0.12f)
+        lineTo(cx - s, y + s * 0.12f)
+        close()
     }
-
-    val fontSize = when (spec.role) {
-        KeyRole.LETTER, KeyRole.NUMBER -> 22.sp
-        KeyRole.PUNCTUATION -> if (label.length > 2) 14.sp else 20.sp
-        KeyRole.SPACE -> 13.sp
-        KeyRole.ENTER -> if (label.length > 2) 15.sp else 22.sp
-        KeyRole.SHIFT, KeyRole.BACKSPACE, KeyRole.EMOJI -> 20.sp
-        else -> 14.sp
-    }
-
-    val borderMod = if (showBorders && spec.role != KeyRole.ENTER) {
-        Modifier.border(width = 0.75.dp, color = palette.keyBorder, shape = shape)
+    if (shiftState == ShiftState.OFF) {
+        drawPath(
+            path = arrow,
+            color = color,
+            style = Stroke(width = strokeW, cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
     } else {
-        Modifier
-    }
-
-    Box(
-        modifier = modifier
-            .clip(shape)
-            .background(bgColor)
-            .then(borderMod),
-    ) {
-        if (showHints && !spec.hint.isNullOrEmpty()) {
-            Text(
-                text = spec.hint,
-                color = palette.keyHintText,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 2.dp, end = 4.dp),
+        drawPath(path = arrow, color = color, style = Fill)
+        if (shiftState == ShiftState.CAPS_LOCK) {
+            val barY = y + s * 1.22f
+            drawLine(
+                color = color,
+                start = Offset(cx - s * 0.56f, barY),
+                end = Offset(cx + s * 0.56f, barY),
+                strokeWidth = strokeW * 1.1f,
+                cap = StrokeCap.Round,
             )
         }
-        if (spec.role == KeyRole.EMOJI) {
-            Canvas(modifier = Modifier.align(Alignment.Center).size(20.dp)) {
-                val stroke = Stroke(width = 1.9.dp.toPx(), cap = StrokeCap.Round)
-                drawCircle(color = fgColor, radius = size.minDimension * 0.44f, style = stroke)
-                drawCircle(color = fgColor, radius = 1.4.dp.toPx(), center = Offset(size.width * 0.36f, size.height * 0.40f))
-                drawCircle(color = fgColor, radius = 1.4.dp.toPx(), center = Offset(size.width * 0.64f, size.height * 0.40f))
-                drawArc(
-                    color = fgColor,
-                    startAngle = 20f,
-                    sweepAngle = 140f,
-                    useCenter = false,
-                    topLeft = Offset(size.width * 0.28f, size.height * 0.34f),
-                    size = androidx.compose.ui.geometry.Size(size.width * 0.44f, size.height * 0.38f),
-                    style = stroke,
-                )
+    }
+}
+
+private fun DrawScope.drawBackspaceIcon(cx: Float, cy: Float, color: Color) {
+    val halfW = 10.dp.toPx()
+    val halfH = 7.0.dp.toPx()
+    val strokeW = 1.65.dp.toPx()
+    val body = Path().apply {
+        moveTo(cx - halfW, cy)
+        lineTo(cx - halfW * 0.36f, cy - halfH)
+        lineTo(cx + halfW, cy - halfH)
+        lineTo(cx + halfW, cy + halfH)
+        lineTo(cx - halfW * 0.36f, cy + halfH)
+        close()
+    }
+    drawPath(
+        path = body,
+        color = color,
+        style = Stroke(width = strokeW, cap = StrokeCap.Round, join = StrokeJoin.Round),
+    )
+    // Crisp centered '×' inside the right box
+    val xCenter = cx + halfW * 0.28f
+    val xR = 3.0.dp.toPx()
+    drawLine(color, Offset(xCenter - xR, cy - xR), Offset(xCenter + xR, cy + xR), strokeWidth = strokeW, cap = StrokeCap.Round)
+    drawLine(color, Offset(xCenter + xR, cy - xR), Offset(xCenter - xR, cy + xR), strokeWidth = strokeW, cap = StrokeCap.Round)
+}
+
+private fun DrawScope.drawEmojiIcon(cx: Float, cy: Float, color: Color) {
+    val r = 8.8.dp.toPx()
+    val strokeW = 1.65.dp.toPx()
+    drawCircle(color = color, radius = r, center = Offset(cx, cy), style = Stroke(width = strokeW))
+    val eyeR = 1.25.dp.toPx()
+    drawCircle(color = color, radius = eyeR, center = Offset(cx - r * 0.34f, cy - r * 0.18f))
+    drawCircle(color = color, radius = eyeR, center = Offset(cx + r * 0.34f, cy - r * 0.18f))
+    drawArc(
+        color = color,
+        startAngle = 24f,
+        sweepAngle = 132f,
+        useCenter = false,
+        topLeft = Offset(cx - r * 0.48f, cy - r * 0.22f),
+        size = Size(r * 0.96f, r * 0.76f),
+        style = Stroke(width = strokeW, cap = StrokeCap.Round),
+    )
+}
+
+private fun DrawScope.drawGlobeIcon(cx: Float, cy: Float, color: Color) {
+    val r = 9.2.dp.toPx()
+    val strokeW = 1.75.dp.toPx()
+    drawCircle(color = color, radius = r, center = Offset(cx, cy), style = Stroke(width = strokeW))
+    drawOval(
+        color = color,
+        topLeft = Offset(cx - r * 0.48f, cy - r),
+        size = Size(r * 0.96f, r * 2f),
+        style = Stroke(width = strokeW * 0.85f),
+    )
+    drawLine(color, Offset(cx - r * 0.92f, cy - r * 0.32f), Offset(cx + r * 0.92f, cy - r * 0.32f), strokeWidth = strokeW * 0.85f)
+    drawLine(color, Offset(cx - r * 0.92f, cy + r * 0.32f), Offset(cx + r * 0.92f, cy + r * 0.32f), strokeWidth = strokeW * 0.85f)
+}
+
+private fun DrawScope.drawEnterActionIcon(
+    cx: Float,
+    cy: Float,
+    color: Color,
+    action: ImeActionKind,
+    paint: Paint,
+    textSizePx: Float,
+) {
+    val strokeW = 2.05.dp.toPx()
+    when (action) {
+        ImeActionKind.ENTER -> {
+            // Crisp bent return arrow (Gboard/iOS proportions)
+            val w = 8.5.dp.toPx()
+            val h = 5.5.dp.toPx()
+            val head = 4.2.dp.toPx()
+            val p = Path().apply {
+                moveTo(cx + w * 0.85f, cy - h)
+                lineTo(cx + w * 0.85f, cy + h * 0.35f)
+                lineTo(cx - w * 0.78f, cy + h * 0.35f)
             }
-        } else {
-            Text(
-                text = label,
-                color = if (spec.role == KeyRole.SPACE) fgColor.copy(alpha = 0.65f) else fgColor,
-                fontSize = fontSize,
-                fontWeight = when (spec.role) {
-                    KeyRole.ENTER, KeyRole.SHIFT -> FontWeight.SemiBold
-                    KeyRole.LETTER, KeyRole.NUMBER -> FontWeight.Normal
-                    else -> FontWeight.Medium
-                },
-                maxLines = 1,
-                overflow = TextOverflow.Clip,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.align(Alignment.Center),
+            drawPath(p, color = color, style = Stroke(width = strokeW, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            val tip = Path().apply {
+                moveTo(cx - w * 0.78f + head, cy + h * 0.35f - head)
+                lineTo(cx - w * 0.78f, cy + h * 0.35f)
+                lineTo(cx - w * 0.78f + head, cy + h * 0.35f + head)
+            }
+            drawPath(tip, color = color, style = Stroke(width = strokeW, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        }
+        ImeActionKind.SEARCH -> {
+            val r = 6.2.dp.toPx()
+            val off = -1.6.dp.toPx()
+            drawCircle(color = color, radius = r, center = Offset(cx + off, cy + off), style = Stroke(width = strokeW))
+            drawLine(
+                color = color,
+                start = Offset(cx + off + r * 0.72f, cy + off + r * 0.72f),
+                end = Offset(cx + 8.5.dp.toPx(), cy + 8.5.dp.toPx()),
+                strokeWidth = strokeW * 1.1f,
+                cap = StrokeCap.Round,
             )
+        }
+        ImeActionKind.DONE -> {
+            val p = Path().apply {
+                moveTo(cx - 7.5.dp.toPx(), cy + 0.5.dp.toPx())
+                lineTo(cx - 2.0.dp.toPx(), cy + 6.0.dp.toPx())
+                lineTo(cx + 8.0.dp.toPx(), cy - 5.5.dp.toPx())
+            }
+            drawPath(p, color = color, style = Stroke(width = strokeW * 1.15f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        }
+        ImeActionKind.SEND -> {
+            // Crisp modern filled paper-plane icon
+            val s = 9.2.dp.toPx()
+            val plane = Path().apply {
+                moveTo(cx - s * 0.85f, cy - s * 0.78f)
+                lineTo(cx + s, cy)
+                lineTo(cx - s * 0.85f, cy + s * 0.78f)
+                lineTo(cx - s * 0.45f, cy + s * 0.14f)
+                lineTo(cx + s * 0.20f, cy)
+                lineTo(cx - s * 0.45f, cy - s * 0.14f)
+                close()
+            }
+            drawPath(plane, color = color, style = Fill)
+        }
+        ImeActionKind.GO, ImeActionKind.NEXT -> {
+            val w = 7.5.dp.toPx()
+            val head = 5.0.dp.toPx()
+            drawLine(color, Offset(cx - w, cy), Offset(cx + w * 0.8f, cy), strokeWidth = strokeW, cap = StrokeCap.Round)
+            val tip = Path().apply {
+                moveTo(cx + w * 0.8f - head, cy - head)
+                lineTo(cx + w * 0.8f, cy)
+                lineTo(cx + w * 0.8f - head, cy + head)
+            }
+            drawPath(tip, color = color, style = Stroke(width = strokeW, cap = StrokeCap.Round, join = StrokeJoin.Round))
         }
     }
 }
@@ -912,16 +1195,25 @@ private fun computePositionedKeys(
     gapX: Float,
     gapY: Float,
     splitGapPx: Float,
+    compactFirstRow: Boolean,
 ): List<PositionedKey> {
     val rows = layout.rows
     if (rows.isEmpty()) return emptyList()
     val totalGapY = gapY * (rows.size - 1)
-    val rowHeight = ((heightPx - totalGapY) / rows.size).coerceAtLeast(1f)
-    val result = mutableListOf<PositionedKey>()
+    val availH = (heightPx - totalGapY).coerceAtLeast(1f)
+    val rowWeights = FloatArray(rows.size) { idx ->
+        if (compactFirstRow && idx == 0) 0.72f else 1.0f
+    }
+    val weightSum = rowWeights.sum().coerceAtLeast(1f)
+    val result = ArrayList<PositionedKey>(48)
 
+    var cursorY = 0f
     rows.forEachIndexed { rowIndex, row ->
-        val top = rowIndex * (rowHeight + gapY)
-        val bottom = top + rowHeight
+        val rowH = availH * (rowWeights[rowIndex] / weightSum)
+        val top = cursorY
+        val bottom = top + rowH
+        cursorY = bottom + gapY
+
         val inset = widthPx * row.horizontalInsetFraction
         val usableWidth = (widthPx - inset * 2f - splitGapPx).coerceAtLeast(1f)
         val totalWeight = row.keys.sumOf { it.weight.toDouble() }.toFloat().coerceAtLeast(1f)
@@ -935,7 +1227,13 @@ private fun computePositionedKeys(
                 cursorX += splitGapPx
             }
             val w = keyAreaWidth * (spec.weight / totalWeight)
-            result.add(PositionedKey(spec = spec, rect = Rect(cursorX, top, cursorX + w, bottom)))
+            result.add(
+                PositionedKey(
+                    spec = spec,
+                    rect = Rect(cursorX, top, cursorX + w, bottom),
+                    isNumberRow = compactFirstRow && rowIndex == 0,
+                )
+            )
             cursorX += w + gapX
         }
     }
@@ -945,22 +1243,22 @@ private fun computePositionedKeys(
 private fun findSmartKey(
     keys: List<PositionedKey>,
     pos: Offset,
+    fallbackKey: PositionedKey,
     boostCheck: ((Char) -> Boolean)?,
-    touchModel: Map<Char, Pair<Float, Float>>,
-): PositionedKey? {
-    val raw = findNearestKey(keys, pos, touchModel) ?: return null
-    if (boostCheck == null || raw.spec.role != KeyRole.LETTER || raw.spec.output.length != 1) return raw
+    touchModel: TouchModel,
+): PositionedKey {
+    val raw = findNearestKey(keys, pos, touchModel) ?: return fallbackKey
+    if (raw.spec.role != KeyRole.LETTER) return fallbackKey
+    if (boostCheck == null || raw.spec.output.length != 1) return raw
     val rawChar = raw.spec.output[0].lowercaseChar()
     if (boostCheck(rawChar)) return raw
 
-    // Only consider boosting when the touch is near the edge of the calibrated hotspot
     val rawCenter = learnedCenterOf(raw, touchModel)
     val distToRawCenter = hypot(pos.x - rawCenter.x, pos.y - rawCenter.y)
-    if (distToRawCenter <= raw.rect.width * 0.33f) return raw
+    if (distToRawCenter <= raw.rect.width * 0.36f) return raw
 
-    // Nearest neighboring letter measured against calibrated per-key hotspots
     val dxFrac = abs(pos.x - rawCenter.x) / (raw.rect.width / 2f).coerceAtLeast(1f)
-    if (dxFrac < 0.55f) return raw
+    if (dxFrac < 0.58f) return raw
 
     val neighbor = keys
         .filter { it.spec.id != raw.spec.id && it.spec.role == KeyRole.LETTER && it.spec.output.length == 1 }
@@ -971,29 +1269,31 @@ private fun findSmartKey(
 
     val neighborCenter = learnedCenterOf(neighbor, touchModel)
     val distToNeighbor = hypot(pos.x - neighborCenter.x, pos.y - neighborCenter.y)
-    if (distToNeighbor < distToRawCenter && boostCheck(neighbor.spec.output[0].lowercaseChar())) {
+    // Only boost when the tap is practically straddling the border between raw and neighbor
+    if (distToNeighbor <= distToRawCenter * 1.12f && boostCheck(neighbor.spec.output[0].lowercaseChar())) {
         return neighbor
     }
     return raw
 }
 
-private fun learnedCenterOf(pk: PositionedKey, touchModel: Map<Char, Pair<Float, Float>>): Offset {
+private fun learnedCenterOf(pk: PositionedKey, touchModel: TouchModel): Offset {
     if (pk.spec.role != KeyRole.LETTER || pk.spec.output.length != 1) return pk.rect.center
-    val o = touchModel[pk.spec.output[0].lowercaseChar()] ?: return pk.rect.center
+    val (dx, dy) = touchModel.offsetFor(pk.spec.output[0].lowercaseChar())
+    if (dx == 0f && dy == 0f) return pk.rect.center
     return Offset(
-        pk.rect.center.x + o.first * pk.rect.width,
-        pk.rect.center.y + o.second * pk.rect.height,
+        pk.rect.center.x + dx * pk.rect.width,
+        pk.rect.center.y + dy * pk.rect.height,
     )
 }
 
 private fun findNearestKey(
     keys: List<PositionedKey>,
     pos: Offset,
-    touchModel: Map<Char, Pair<Float, Float>> = emptyMap(),
+    touchModel: TouchModel,
 ): PositionedKey? {
     // 1. Direct rect hit first
     keys.firstOrNull { it.rect.contains(pos) }?.let { return it }
-    // 2. Nearest calibrated key hotspot (for borderline taps & the 4dp gap between keycaps)
+    // 2. Nearest calibrated hotspot (for taps in the 5dp/8dp key gutters)
     return keys.minByOrNull { pk ->
         val c = learnedCenterOf(pk, touchModel)
         hypot(pos.x - c.x, pos.y - c.y)

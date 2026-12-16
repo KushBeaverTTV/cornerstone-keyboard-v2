@@ -218,4 +218,27 @@ class InputControllerTest {
         ctrl.onKeyPressed(shiftKey, bridge, settings)
         assertEquals(ShiftState.CAPS_LOCK, ctrl.snapshot.shiftState)
     }
+
+    @Test
+    fun retroactiveContextRepairFixesPreviousWordAndSupportsOneTapUndo() {
+        val bridge = FakeInputBridge("What are you even taking ")
+        val ctrl = InputController()
+        val settings = KeyboardSettings(autoCorrect = true, autoCapitalize = false)
+        ctrl.onStartField(bridge, FieldContext.NORMAL, ImeActionKind.ENTER, false, settings)
+
+        "about".forEach { ctrl.onKeyPressed(key(it.toString()), bridge, settings) }
+        ctrl.onKeyPressed(
+            spaceKey,
+            bridge,
+            settings,
+            retroactiveLookup = { prev, cur ->
+                if (prev.equals("taking", true) && cur.equals("about", true)) "talking" else null
+            },
+        )
+        assertEquals("What are you even talking about ", bridge.fullText)
+
+        // Single backspace reverts retroactive repair cleanly
+        ctrl.onKeyPressed(bkspKey, bridge, settings)
+        assertEquals("What are you even taking about ", bridge.fullText)
+    }
 }

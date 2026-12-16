@@ -68,9 +68,11 @@ import com.cornerstone.keyboard.layout.KeySpec
 import com.cornerstone.keyboard.layout.KeyboardLayouts
 import com.cornerstone.keyboard.layout.KeyboardPage
 import com.cornerstone.keyboard.layout.ShiftState
+import com.cornerstone.keyboard.predict.KeyGeometry
 import com.cornerstone.keyboard.predict.PredictionEngine
 import com.cornerstone.keyboard.predict.SuggestionItem
 import com.cornerstone.keyboard.predict.SwipeDecoder
+import com.cornerstone.keyboard.predict.TapPoint
 import com.cornerstone.keyboard.predict.TouchModel
 import com.cornerstone.keyboard.predict.TypingStats
 import com.cornerstone.keyboard.llm.LmAutocorrect
@@ -87,6 +89,7 @@ import com.cornerstone.keyboard.ui.EmojiPickerPanel
 import com.cornerstone.keyboard.ui.GifPickerPanel
 import com.cornerstone.keyboard.ui.InternalInputBanner
 import com.cornerstone.keyboard.ui.InternalInputRequest
+import com.cornerstone.keyboard.ui.KeyTapMeta
 import com.cornerstone.keyboard.ui.KeyboardSurface
 import com.cornerstone.keyboard.ui.MoreToolsPanel
 import com.cornerstone.keyboard.ui.ResizeAndModePanel
@@ -164,16 +167,25 @@ class CornerstoneImeService :
     private var pcReplacementRules: Map<String, String> = emptyMap()
     private var lastCommittedVoiceText: String? = null
     private var lastPreviousWord: String? = null
+    private var lastPrevPrevWord: String? = null
+    private var lastWordUserLocked: Boolean = false
     private var aiFixExpiryJob: Job? = null
 
-    // Adaptive touch calibration + local-only typing health stats
+    // Adaptive touch calibration (confirmed-word only) + live tap-trace for probabilistic autocorrect
     private val touchModel = TouchModel()
     private val typingStats = TypingStats()
-    private var touchModelOffsets by mutableStateOf<Map<Char, Pair<Float, Float>>>(emptyMap())
+    private val composingTapPoints = ArrayList<TapPoint>(24)
+    private val pendingCleanTouchSamples = ArrayList<Triple<Char, Float, Float>>(24)
+    private var keyGeometry: KeyGeometry? = null
     private var statsSaveJob: Job? = null
     private var touchSaveJob: Job? = null
 
-    // On-device LM autocorrect judge (Qwen3.5-0.8B): debounced, off the main thread
+    // Non-blocking suggestion pipeline (off main thread, instant sync fallback on commit)
+    private var suggestJob: Job? = null
+    private var suggestGen: Long = 0L
+    private var latestSuggestedWord: String? = null
+
+    // Optional on-device LM autocorrect judge (off by default — saves ~550 MB RAM)
     private var lmCorrectedWord by mutableStateOf<String?>(null)
     private var lmCorrectedFor: String? = null
     private var lmJob: Job? = null
@@ -203,7 +215,7 @@ class CornerstoneImeService :
             replacementsProvider = { pcReplacementRules },
         )
 
-        // Load MIT 30k English dictionary + auto-sync PC dictation profile in background
+        // Load clean 45k English dictionary + 55k real bigrams + PC dictation profile in background
         serviceScope.launch(Dispatchers.IO) {
             predictionEngine.loadFromAssets(this@CornerstoneImeService)
             predictionEngine.updatePersonalDictionary(
@@ -216,7 +228,6 @@ class CornerstoneImeService :
             touchModel.restore(prefsStore.read(PrefKeys.TOUCH_MODEL_JSON) ?: "")
             typingStats.restore(prefsStore.read(PrefKeys.TYPING_STATS_JSON) ?: "")
             withContext(Dispatchers.Main) {
-                touchModelOffsets = touchModel.snapshot()
                 refreshSuggestions()
             }
         }
@@ -225,6 +236,7 @@ class CornerstoneImeService :
         serviceScope.launch {
             prefsStore.settingsFlow.collect { updated ->
                 val themeChanged = updated.themeMode != settings.themeMode
+                val lmDisabled = settings.onDeviceLmEnabled && !updated.onDeviceLmEnabled
                 settings = updated
                 expansionsCache = TextExpansionCodec.parse(updated.textExpansionsJson)
                 predictionEngine.updatePersonalDictionary(
@@ -233,6 +245,10 @@ class CornerstoneImeService :
                 predictionEngine.updateBlacklist(
                     PredictionEngine.parseWordListJson(updated.wordBlacklistJson)
                 )
+                if (lmDisabled) {
+                    lmJob?.cancel()
+                    serviceScope.launch(Dispatchers.IO) { LmAutocorrect.unload() }
+                }
                 if (themeChanged || !::themeWatcher.isInitialized) {
                     refreshTheme()
                 }
@@ -319,6 +335,8 @@ class CornerstoneImeService :
                             .background(activePalette.keyboardBackground)
                             .navigationBarsPadding(),
                     ) {
+                        // Crisp top boundary separating the keyboard surface from the app canvas above
+                        HorizontalDivider(color = activePalette.divider)
                         if (activeInternal != null) {
                             InternalInputBanner(
                                 request = activeInternal,
@@ -353,11 +371,15 @@ class CornerstoneImeService :
                                     haptics.onKeyPress(activeSettings, strong = false)
                                     typingStats.recordSuggestionPick()
                                     scheduleStatsSave()
+                                    composingTapPoints.clear()
+                                    pendingCleanTouchSamples.clear()
                                     inputSnapshot = inputController.onSuggestionPicked(
                                         word = item.word,
                                         bridge = inputBridge,
                                         settings = activeSettings,
-                                        onWordCommitted = { committed -> onWordCommitted(committed) },
+                                        onWordCommitted = { committed ->
+                                            onWordCommitted(committed, wasAutoCorrected = true, userLocked = true)
+                                        },
                                     )
                                     refreshSuggestions()
                                 },
@@ -396,15 +418,19 @@ class CornerstoneImeService :
                             KeyboardSurface(
                                 layout = layout,
                                 shiftState = snap.shiftState,
+                                imeAction = snap.imeAction,
                                 settings = activeSettings,
                                 palette = activePalette,
-                                onKeyPress = { key -> handleKeyboardKeyPress(key) },
+                                touchModel = touchModel,
+                                onKeyPress = { key, meta -> handleKeyboardKeyPress(key, meta) },
                                 onPopupPick = { text ->
                                     if (internalInputRequest != null) {
                                         internalInputText += text
                                         internalInputRequest?.liveUpdate?.invoke(internalInputText)
                                     } else {
                                         pendingAiFix = null
+                                        composingTapPoints.clear()
+                                        pendingCleanTouchSamples.clear()
                                         inputSnapshot = inputController.onPopupTextSelected(
                                             text = text,
                                             bridge = inputBridge,
@@ -427,6 +453,8 @@ class CornerstoneImeService :
                                 },
                                 onSpacebarCursorDelta = { delta ->
                                     if (internalInputRequest == null) {
+                                        composingTapPoints.clear()
+                                        pendingCleanTouchSamples.clear()
                                         inputController.onSpacebarCursorMove(delta, inputBridge)
                                         inputSnapshot = inputController.snapshot
                                     }
@@ -438,6 +466,7 @@ class CornerstoneImeService :
                                             internalInputRequest?.liveUpdate?.invoke(internalInputText)
                                         }
                                     } else {
+                                        trimLastTapMeta()
                                         inputSnapshot = inputController.onKeyPressed(
                                             key = KeySpec("backspace", "⌫", "", role = KeyRole.BACKSPACE),
                                             bridge = inputBridge,
@@ -451,14 +480,14 @@ class CornerstoneImeService :
                                         internalInputText = internalInputText.trimEnd().substringBeforeLast(' ', "")
                                         internalInputRequest?.liveUpdate?.invoke(internalInputText)
                                     } else {
+                                        composingTapPoints.clear()
+                                        pendingCleanTouchSamples.clear()
                                         inputController.deleteWordBackward(inputBridge, activeSettings)
                                         inputSnapshot = inputController.snapshot
                                         refreshSuggestions()
                                     }
                                 },
-                                onSwipeFinished = { points, centers ->
-                                    // Decode off the main thread: start/end buckets now fan out wider,
-                                    // and the finger-lift frame must stay free for the trail fade.
+                                onSwipeFinished = { points, centers, fallbackKey ->
                                     val prevWord = lastPreviousWord
                                     val swipeSettings = activeSettings
                                     val useInternalInput = internalInputRequest != null
@@ -469,7 +498,16 @@ class CornerstoneImeService :
                                             dictionary = predictionEngine,
                                             previousWord = prevWord,
                                         )
-                                        val best = candidates.firstOrNull() ?: return@launch
+                                        val best = candidates.firstOrNull()
+                                        if (best == null) {
+                                            // Never swallow a gesture that failed to decode as a word
+                                            if (fallbackKey != null) {
+                                                withContext(Dispatchers.Main) {
+                                                    handleKeyboardKeyPress(fallbackKey, null)
+                                                }
+                                            }
+                                            return@launch
+                                        }
                                         typingStats.recordSwipeCommit()
                                         withContext(Dispatchers.Main) {
                                             scheduleStatsSave()
@@ -479,11 +517,15 @@ class CornerstoneImeService :
                                                 internalInputText += sep + best
                                                 internalInputRequest?.liveUpdate?.invoke(internalInputText)
                                             } else {
+                                                composingTapPoints.clear()
+                                                pendingCleanTouchSamples.clear()
                                                 inputSnapshot = inputController.onSwipeWordCommitted(
                                                     word = best,
                                                     bridge = inputBridge,
                                                     settings = swipeSettings,
-                                                    onWordCommitted = { committed -> onWordCommitted(committed) },
+                                                    onWordCommitted = { committed ->
+                                                        onWordCommitted(committed, wasAutoCorrected = false, userLocked = false)
+                                                    },
                                                 )
                                                 suggestions = candidates.map { SuggestionItem(it) }
                                                 currentAutoCorrect = null
@@ -491,22 +533,13 @@ class CornerstoneImeService :
                                         }
                                     }
                                 },
+                                onKeyGeometryChanged = { geom -> keyGeometry = geom },
                                 smartKeyHitBoostCheck = if (snap.composingWord.isNotEmpty() && activeInternal == null) {
                                     { candidateChar ->
                                         predictionEngine.isValidPrefix(snap.composingWord + candidateChar)
                                     }
                                 } else {
                                     null
-                                },
-                                touchModel = touchModelOffsets,
-                                onTouchSample = { char, dx, dy ->
-                                    if (!snap.isPrivateField && !activeSettings.incognitoMode) {
-                                        typingStats.recordTap()
-                                        touchModel.record(char, dx, dy)
-                                        touchModelOffsets = touchModel.snapshot()
-                                        scheduleTouchModelSave()
-                                        scheduleStatsSave()
-                                    }
                                 },
                                 onFloatingDrag = { dxFrac, dLiftDp ->
                                     val nextX = (activeSettings.floatingOffsetXFraction + dxFrac).coerceIn(0f, 1f)
@@ -761,7 +794,12 @@ class CornerstoneImeService :
         activePanel = internalReturnPanel
     }
 
-    private fun handleKeyboardKeyPress(key: KeySpec) {
+    private fun trimLastTapMeta() {
+        if (composingTapPoints.isNotEmpty()) composingTapPoints.removeAt(composingTapPoints.lastIndex)
+        if (pendingCleanTouchSamples.isNotEmpty()) pendingCleanTouchSamples.removeAt(pendingCleanTouchSamples.lastIndex)
+    }
+
+    private fun handleKeyboardKeyPress(key: KeySpec, tapMeta: KeyTapMeta? = null) {
         val activeInternal = internalInputRequest
         if (activeInternal != null) {
             when (key.role) {
@@ -798,20 +836,72 @@ class CornerstoneImeService :
             KeyRole.LANGUAGE_SWITCH -> cycleActiveLanguage()
             else -> {
                 pendingAiFix = null
+
+                // Maintain tap-trace & pending clean touch samples in lockstep with composingWord
+                if (key.role == KeyRole.LETTER) {
+                    if (!inputSnapshot.isPrivateField && !settings.incognitoMode) {
+                        typingStats.recordTap()
+                        scheduleStatsSave()
+                    }
+                    if (tapMeta != null && key.output.length == 1) {
+                        composingTapPoints.add(tapMeta.tapPoint)
+                        pendingCleanTouchSamples.add(
+                            Triple(key.output[0].lowercaseChar(), tapMeta.relDx, tapMeta.relDy)
+                        )
+                    } else {
+                        // Missing meta (e.g. swipe fallback) -> clear tap-trace for this word so lengths stay aligned
+                        composingTapPoints.clear()
+                    }
+                } else if (key.role == KeyRole.BACKSPACE && inputSnapshot.composingWord.isNotEmpty()) {
+                    trimLastTapMeta()
+                }
+
+                // If committing a composing word via Space/Enter/Punctuation and the async suggest
+                // for the latest character hasn't landed yet, resolve synchronously (< 0.4 ms) so
+                // fast typists NEVER miss an autocorrect on commit!
+                val isCommitKey = key.role == KeyRole.SPACE || key.role == KeyRole.ENTER ||
+                    key.role == KeyRole.PUNCTUATION || key.role == KeyRole.NUMBER
+                val effectiveAutoCorrect = if (isCommitKey &&
+                    inputSnapshot.composingWord.isNotEmpty() &&
+                    latestSuggestedWord != inputSnapshot.composingWord
+                ) {
+                    computeSuggestionsSync(inputSnapshot.composingWord)
+                } else {
+                    currentAutoCorrect
+                }
+
                 inputSnapshot = inputController.onKeyPressed(
                     key = key,
                     bridge = inputBridge,
                     settings = settings,
-                    autoCorrectCandidate = currentAutoCorrect,
+                    autoCorrectCandidate = effectiveAutoCorrect,
                     expansionLookup = { word -> expansionsCache[word] ?: pcReplacementRules[word] },
-                    onWordCommitted = { committed -> onWordCommitted(committed) },
+                    retroactiveLookup = { prev, cur ->
+                        if (lastWordUserLocked) {
+                            null
+                        } else {
+                            predictionEngine.findRetroactiveCorrection(lastPrevPrevWord, prev, cur)
+                        }
+                    },
+                    onWordCommitted = { committed, wasAutoCorrected ->
+                        onWordCommitted(committed, wasAutoCorrected = wasAutoCorrected, userLocked = false)
+                    },
                     onSentenceBoundary = { before -> maybeOfferAiFix(before) },
                     onAutoCorrectApplied = { typingStats.recordAutoCorrect(applied = true); scheduleStatsSave() },
                     onUndoReverted = { undo ->
-                        if (undo.kind == UndoKind.AUTO_CORRECT) typingStats.recordAutoCorrect(applied = false)
+                        if (undo.kind == UndoKind.AUTO_CORRECT) {
+                            typingStats.recordAutoCorrect(applied = false)
+                            lastWordUserLocked = true
+                        }
+                        composingTapPoints.clear()
+                        pendingCleanTouchSamples.clear()
                         scheduleStatsSave()
                     },
                 )
+                if (inputSnapshot.composingWord.isEmpty()) {
+                    composingTapPoints.clear()
+                    pendingCleanTouchSamples.clear()
+                }
                 refreshSuggestions()
                 scheduleLmJudge()
             }
@@ -846,7 +936,12 @@ class CornerstoneImeService :
             settings = settings,
         )
         inputController.recordUndoPoint(inputBridge)
-        lastPreviousWord = extractPreviousWord(inputBridge.getTextBeforeCursor(60))
+        composingTapPoints.clear()
+        pendingCleanTouchSamples.clear()
+        val beforeStart = inputBridge.getTextBeforeCursor(80)
+        lastPreviousWord = extractPreviousWord(beforeStart)
+        lastPrevPrevWord = extractSecondToLastWord(beforeStart)
+        lastWordUserLocked = false
         refreshSuggestions()
     }
 
@@ -874,6 +969,8 @@ class CornerstoneImeService :
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         if (candidatesStart == -1 && candidatesEnd == -1 && inputSnapshot.composingWord.isNotEmpty()) {
+            composingTapPoints.clear()
+            pendingCleanTouchSamples.clear()
             inputSnapshot = inputController.onCursorOrSelectionChanged(inputBridge, settings)
             refreshSuggestions()
         }
@@ -915,9 +1012,18 @@ class CornerstoneImeService :
         }
     }
 
-    private fun onWordCommitted(word: String) {
+    private fun onWordCommitted(word: String, wasAutoCorrected: Boolean = false, userLocked: Boolean = false) {
+        // Only train TouchModel on clean, un-autocorrected words so typos NEVER poison key hotspots!
+        if (!wasAutoCorrected && !inputSnapshot.isPrivateField && !settings.incognitoMode && pendingCleanTouchSamples.isNotEmpty()) {
+            touchModel.recordBatch(pendingCleanTouchSamples.toList())
+            scheduleTouchModelSave()
+        }
+        composingTapPoints.clear()
+        pendingCleanTouchSamples.clear()
         predictionEngine.recordCommittedWord(word, lastPreviousWord, inputSnapshot.isPrivateField)
+        lastPrevPrevWord = lastPreviousWord
         lastPreviousWord = word
+        lastWordUserLocked = userLocked
         inputController.recordUndoPoint(inputBridge)
     }
 
@@ -937,56 +1043,106 @@ class CornerstoneImeService :
         }
     }
 
-    private fun refreshSuggestions() {
-        if (!settings.showSuggestions || inputSnapshot.isPrivateField) {
-            suggestions = emptyList()
-            currentAutoCorrect = null
-            return
-        }
-        val composing = inputSnapshot.composingWord
+    /** Fast (< 0.4 ms) synchronous fallback used only when a commit key arrives ahead of async suggest. */
+    private fun computeSuggestionsSync(composing: String): String? {
+        if (!settings.showSuggestions || inputSnapshot.isPrivateField || composing.isEmpty()) return null
         val started = System.nanoTime()
         val result = predictionEngine.suggest(
             composingWord = composing,
             previousWord = lastPreviousWord,
             autoCorrectEnabled = settings.autoCorrect,
             maxSuggestions = 3,
+            tapPoints = composingTapPoints.toList(),
+            keyGeometry = keyGeometry,
         )
         typingStats.recordSuggestLatency(System.nanoTime() - started)
-        var items = result.items
-        var autoCorrect = result.autoCorrectWord
+        val (items, autoCorrect) = applyLmOverlay(composing, result.items, result.autoCorrectWord)
+        suggestions = items
+        currentAutoCorrect = autoCorrect
+        latestSuggestedWord = composing
+        return autoCorrect
+    }
 
-        // On-device LM overlay: when the tiny model has judged THIS word (debounced
-        // in the background while the user was still typing), its verdict wins.
+    private fun applyLmOverlay(
+        composing: String,
+        baseItems: List<SuggestionItem>,
+        baseAutoCorrect: String?,
+    ): Pair<List<SuggestionItem>, String?> {
+        var items = baseItems
+        var autoCorrect = baseAutoCorrect
         val lm = lmCorrectedWord
         if (lm != null && composing.isNotEmpty() && lmCorrectedFor == composing.lowercase()) {
             if (lm == composing.lowercase()) {
-                // LM says the typed word is right -> veto any statistical autocorrect
                 autoCorrect = null
             } else if (settings.autoCorrect) {
                 autoCorrect = lm
             }
             if (lm != composing.lowercase()) {
-                // LM's word becomes the top suggestion; drop statistical duplicates
                 val merged = ArrayList<SuggestionItem>(items.size + 1)
-                merged.add(SuggestionItem(lm))
+                merged.add(SuggestionItem(lm, isAutoCorrect = settings.autoCorrect))
                 for (item in items) {
                     if (merged.size >= 3) break
-                    if (item.word.lowercase() != lm) merged.add(item)
+                    if (item.word.lowercase() != lm) merged.add(item.copy(isAutoCorrect = false))
                 }
                 items = merged
             }
         }
-        suggestions = items
-        currentAutoCorrect = autoCorrect
+        return items to autoCorrect
     }
 
     /**
-     * Kick a debounced on-device LM judgement for the word being composed.
-     * Fast typists cancel it on the next keystroke; a pause lets the tiny model
-     * weigh in before the space bar commits the word. Never on the main thread.
+     * Non-blocking suggestion computation off the main thread (Dispatchers.Default) with a
+     * generation counter so rapid typing never stalls the UI frame.
+     */
+    private fun refreshSuggestions() {
+        suggestJob?.cancel()
+        if (!settings.showSuggestions || inputSnapshot.isPrivateField) {
+            suggestions = emptyList()
+            currentAutoCorrect = null
+            latestSuggestedWord = null
+            return
+        }
+        val composing = inputSnapshot.composingWord
+        val prevWord = lastPreviousWord
+        val autoCorrectEnabled = settings.autoCorrect
+        val tapSnapshot = if (composingTapPoints.size == composing.length) composingTapPoints.toList() else emptyList()
+        val geomSnapshot = keyGeometry
+        val gen = ++suggestGen
+
+        suggestJob = serviceScope.launch(Dispatchers.Default) {
+            val started = System.nanoTime()
+            val result = predictionEngine.suggest(
+                composingWord = composing,
+                previousWord = prevWord,
+                autoCorrectEnabled = autoCorrectEnabled,
+                maxSuggestions = 3,
+                tapPoints = tapSnapshot,
+                keyGeometry = geomSnapshot,
+            )
+            val elapsed = System.nanoTime() - started
+            typingStats.recordSuggestLatency(elapsed)
+            withContext(Dispatchers.Main.immediate) {
+                if (gen != suggestGen) return@withContext
+                val (items, autoCorrect) = applyLmOverlay(composing, result.items, result.autoCorrectWord)
+                suggestions = items
+                currentAutoCorrect = autoCorrect
+                latestSuggestedWord = composing
+            }
+        }
+    }
+
+    /**
+     * Optional on-device LM judge (disabled by default to keep IME RAM ~75 MB instead of 780 MB
+     * and prevent multi-second CPU spikes during typing). When explicitly enabled in Settings,
+     * runs debounced off the main thread.
      */
     private fun scheduleLmJudge() {
         lmJob?.cancel()
+        if (!settings.onDeviceLmEnabled) {
+            lmCorrectedWord = null
+            lmCorrectedFor = null
+            return
+        }
         val composing = inputSnapshot.composingWord
         if (composing.length < 2 || inputSnapshot.isPrivateField || !settings.showSuggestions) {
             lmCorrectedWord = null
@@ -1241,5 +1397,13 @@ class CornerstoneImeService :
         val lastSpace = trimmed.lastIndexOfAny(charArrayOf(' ', '\n', '\t'))
         val token = trimmed.substring(lastSpace + 1).trim { !it.isLetter() && it != '\'' }
         return token.takeIf { it.isNotEmpty() }
+    }
+
+    private fun extractSecondToLastWord(beforeCursor: String): String? {
+        val trimmed = beforeCursor.trimEnd()
+        if (trimmed.isEmpty()) return null
+        val lastSpace = trimmed.lastIndexOfAny(charArrayOf(' ', '\n', '\t'))
+        if (lastSpace <= 0) return null
+        return extractPreviousWord(trimmed.substring(0, lastSpace))
     }
 }
