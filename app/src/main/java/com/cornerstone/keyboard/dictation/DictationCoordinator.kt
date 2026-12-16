@@ -116,6 +116,7 @@ class DictationCoordinator(
     private val scope: CoroutineScope,
     private val onStateChange: (DictationUiState) -> Unit,
     private val onVoiceIntent: (VoiceIntent) -> Unit,
+    private val replacementsProvider: () -> Map<String, String> = { emptyMap() },
 ) {
     private var speechRecognizer: SpeechRecognizer? = null
     private var pcRecordingJob: Job? = null
@@ -268,7 +269,8 @@ class DictationCoordinator(
                 val best = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
                 emitState(DictationUiState.Idle)
                 if (best.isNotBlank()) {
-                    onVoiceIntent(VoiceCommandParser.parse(best))
+                    // Android Speech output is raw: spoken punctuation + synced replacements first
+                    onVoiceIntent(VoiceCommandParser.parse(DictationTextCleaner.clean(best, replacementsProvider())))
                 }
             }
             override fun onPartialResults(partialResults: Bundle?) {

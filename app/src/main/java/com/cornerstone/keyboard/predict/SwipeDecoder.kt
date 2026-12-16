@@ -23,6 +23,7 @@ object SwipeDecoder {
         keyCenters: List<NormalizedKeyCenter>,
         dictionary: PredictionEngine,
         maxResults: Int = 3,
+        previousWord: String? = null,
     ): List<String> {
         if (rawPoints.size < 3 || keyCenters.isEmpty()) return emptyList()
 
@@ -33,8 +34,9 @@ object SwipeDecoder {
 
         val startPt = rawPoints.first()
         val endPt = rawPoints.last()
-        val startChars = nearestChars(startPt, keyCenters, count = 2)
-        val endChars = nearestChars(endPt, keyCenters, count = 2)
+        // 3 nearest keys at each end: imprecise finger starts/stops still reach the right bucket
+        val startChars = nearestChars(startPt, keyCenters, count = 3)
+        val endChars = nearestChars(endPt, keyCenters, count = 3)
         if (startChars.isEmpty() || endChars.isEmpty()) return emptyList()
 
         val candidates = dictionary.candidatesForStartEnd(startChars, endChars)
@@ -100,10 +102,12 @@ object SwipeDecoder {
             val startPenalty = if (alpha.first() == startNearestChar) 0.0 else 0.045
             val endPenalty = if (alpha.last() == endNearestChar) 0.0 else 0.045
 
-            // Combined cost (lower is better), gently nudged by log frequency
+            // Combined cost (lower is better), gently nudged by log frequency + bigram context
             val geometricCost = meanShapeDist * 1.15 + meanWaypointDist * 0.95 + maxMiss * 0.35 + startPenalty + endPenalty
             if (geometricCost > 0.42) continue
-            val totalScore = geometricCost - entry.logFreq * 0.0045
+            val totalScore = geometricCost -
+                entry.logFreq * 0.0045 -
+                dictionary.contextBoostFor(entry.lower, previousWord) * 0.012
             scored.add(entry.word to totalScore)
         }
 

@@ -209,7 +209,7 @@ class InputController(
             finishComposition(bridge)
             pendingUndo = null
             bridge.commitText(out, 1)
-            if (out.lastOrNull()?.let { it in SENTENCE_TERMINATORS } == true) {
+            if (out.lastOrNull()?.let { it in SENTENCE_TERMINATORS } == true && settings.aiFixEnabled) {
                 onSentenceBoundary(bridge.getTextBeforeCursor(320))
             }
             val nextShift = computeAutoShift(bridge, snapshot.fieldContext, settings.autoCapitalize, snapshot.shiftState)
@@ -492,7 +492,9 @@ class InputController(
                 lastSpaceTapMs = 0L
                 val nextShift = computeAutoShift(bridge, snapshot.fieldContext, settings.autoCapitalize, snapshot.shiftState)
                 snapshot = snapshot.copy(shiftState = nextShift)
-                onSentenceBoundary(bridge.getTextBeforeCursor(320))
+                if (settings.aiFixEnabled) {
+                    onSentenceBoundary(bridge.getTextBeforeCursor(320))
+                }
                 return
             }
         }
@@ -516,9 +518,11 @@ class InputController(
         pendingUndo = null
         bridge.commitText(" ", 1)
         lastSpaceTapMs = now
-        val before = bridge.getTextBeforeCursor(320)
-        if (before.trimEnd().lastOrNull()?.let { it in SENTENCE_TERMINATORS } == true) {
-            onSentenceBoundary(before)
+        if (settings.aiFixEnabled) {
+            val before = bridge.getTextBeforeCursor(320)
+            if (before.trimEnd().lastOrNull()?.let { it in SENTENCE_TERMINATORS } == true) {
+                onSentenceBoundary(before)
+            }
         }
         val nextShift = computeAutoShift(bridge, snapshot.fieldContext, settings.autoCapitalize, snapshot.shiftState)
         snapshot = snapshot.copy(shiftState = nextShift)
@@ -556,7 +560,7 @@ class InputController(
             if (before.length >= 2 && before.last() == ' ' && before[before.length - 2].isLetterOrDigit() && lastSpaceTapMs == 0L) {
                 bridge.deleteSurroundingText(1, 0)
                 bridge.commitText("$text ", 1)
-                if (text[0] in SENTENCE_TERMINATORS) {
+                if (text[0] in SENTENCE_TERMINATORS && settings.aiFixEnabled) {
                     onSentenceBoundary(bridge.getTextBeforeCursor(320))
                 }
                 val nextShift = computeAutoShift(bridge, snapshot.fieldContext, settings.autoCapitalize, snapshot.shiftState)
@@ -566,7 +570,7 @@ class InputController(
         }
 
         bridge.commitText(text, 1)
-        if (text.lastOrNull()?.let { it in SENTENCE_TERMINATORS } == true) {
+        if (text.lastOrNull()?.let { it in SENTENCE_TERMINATORS } == true && settings.aiFixEnabled) {
             val before = bridge.getTextBeforeCursor(320)
             lastCommittedSentenceText = before
             onSentenceBoundary(before)

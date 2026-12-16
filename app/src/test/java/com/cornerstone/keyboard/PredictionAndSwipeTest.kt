@@ -2,6 +2,7 @@ package com.cornerstone.keyboard
 
 import com.cornerstone.keyboard.predict.PredictionEngine
 import com.cornerstone.keyboard.predict.SwipeDecoder
+import com.cornerstone.keyboard.dictation.DictationTextCleaner
 import com.cornerstone.keyboard.ui.NormalizedKeyCenter
 import com.cornerstone.keyboard.ui.SwipePoint
 import org.junit.Assert.assertEquals
@@ -75,6 +76,51 @@ class PredictionAndSwipeTest {
         // Dropped double-letter typo: "tomorow" -> "tomorrow"
         val tomorowRes = engine.suggest("tomorow", previousWord = null, autoCorrectEnabled = true)
         assertEquals("tomorrow", tomorowRes.autoCorrectWord)
+    }
+
+    @Test
+    fun runTogetherWordsSplitIntoTwoRealWords() {
+        val engine = loadBundledDictionary()
+        // "inthe" -> "in the" (both halves extremely frequent: auto-applies)
+        val res = engine.suggest("inthe", previousWord = null, autoCorrectEnabled = true)
+        assertEquals("in the", res.autoCorrectWord)
+    }
+
+    @Test
+    fun bigramContextBoostsCorrectionsAndCompletions() {
+        val engine = loadBundledDictionary()
+        // Built-in bigram: "thank" -> "you"
+        assertTrue(engine.contextBoostFor("you", "thank") > 0.0)
+        assertEquals(0.0, engine.contextBoostFor("xylophone", "thank"), 0.0)
+        // Learned bigram overrides nothing-absent behavior
+        engine.recordCommittedWord("Cornerstone", "love", isPrivate = false)
+        assertTrue(engine.contextBoostFor("cornerstone", "love") >= 2.5)
+    }
+
+    @Test
+    fun dictationCleanerHandlesSpokenPunctuationReplacementsAndCaps() {
+        val cleaned = DictationTextCleaner.clean(
+            "this is a test period next one comma are you serious question mark",
+        )
+        assertEquals("This is a test. Next one, are you serious?", cleaned)
+
+        val replaced = DictationTextCleaner.clean(
+            "i use the cornerstone deskop nightly",
+            replacements = mapOf("deskop" to "desktop"),
+        )
+        assertEquals("I use the cornerstone desktop nightly", replaced)
+
+        val untouched = DictationTextCleaner.clean("")
+        assertEquals("", untouched)
+    }
+
+    @Test
+    fun swipeDecoderUsesPreviousWordContext() {
+        val engine = loadBundledDictionary()
+        val centers = qwertyCenters()
+        val path = syntheticSwipeFor("you", centers)
+        val decoded = SwipeDecoder.decode(path, centers, engine, maxResults = 3, previousWord = "thank")
+        assertTrue("Expected 'you' in top 3 with bigram context, got $decoded", decoded.any { it == "you" })
     }
 
     @Test

@@ -23,6 +23,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
@@ -184,6 +185,7 @@ class CornerstoneImeService :
             scope = serviceScope,
             onStateChange = { dictationState = it },
             onVoiceIntent = { handleVoiceIntent(it) },
+            replacementsProvider = { pcReplacementRules },
         )
 
         // Load MIT 30k English dictionary + auto-sync PC dictation profile in background
@@ -271,15 +273,26 @@ class CornerstoneImeService :
                 val activeSettings = settings
                 val snap = inputSnapshot
                 val activeInternal = internalInputRequest
-                val layout = KeyboardLayouts.build(
-                    layoutId = activeSettings.layoutId,
-                    language = activeSettings.activeLanguage,
-                    multiLanguageEnabled = activeSettings.enabledLanguages.size > 1,
-                    page = snap.page,
-                    showNumberRow = activeSettings.showNumberRow,
-                    fieldContext = snap.fieldContext,
-                    imeAction = snap.imeAction,
-                )
+                // Layout objects are stable for a given page/settings combo; rebuild only when inputs change
+                val layout = remember(
+                    activeSettings.layoutId,
+                    activeSettings.activeLanguage,
+                    activeSettings.enabledLanguages.size > 1,
+                    snap.page,
+                    activeSettings.showNumberRow,
+                    snap.fieldContext,
+                    snap.imeAction,
+                ) {
+                    KeyboardLayouts.build(
+                        layoutId = activeSettings.layoutId,
+                        language = activeSettings.activeLanguage,
+                        multiLanguageEnabled = activeSettings.enabledLanguages.size > 1,
+                        page = snap.page,
+                        showNumberRow = activeSettings.showNumberRow,
+                        fieldContext = snap.fieldContext,
+                        imeAction = snap.imeAction,
+                    )
+                }
 
                 MaterialTheme(colorScheme = activePalette.materialColorScheme) {
                     Column(
@@ -424,23 +437,35 @@ class CornerstoneImeService :
                                     }
                                 },
                                 onSwipeFinished = { points, centers ->
-                                    val candidates = SwipeDecoder.decode(points, centers, predictionEngine)
-                                    val best = candidates.firstOrNull()
-                                    if (best != null) {
-                                        haptics.onKeyPress(activeSettings, strong = false)
-                                        if (internalInputRequest != null) {
-                                            val sep = if (internalInputText.isNotEmpty() && !internalInputText.endsWith(' ')) " " else ""
-                                            internalInputText += sep + best
-                                            internalInputRequest?.liveUpdate?.invoke(internalInputText)
-                                        } else {
-                                            inputSnapshot = inputController.onSwipeWordCommitted(
-                                                word = best,
-                                                bridge = inputBridge,
-                                                settings = activeSettings,
-                                                onWordCommitted = { committed -> onWordCommitted(committed) },
-                                            )
-                                            suggestions = candidates.map { SuggestionItem(it) }
-                                            currentAutoCorrect = null
+                                    // Decode off the main thread: start/end buckets now fan out wider,
+                                    // and the finger-lift frame must stay free for the trail fade.
+                                    val prevWord = lastPreviousWord
+                                    val swipeSettings = activeSettings
+                                    val useInternalInput = internalInputRequest != null
+                                    serviceScope.launch(Dispatchers.Default) {
+                                        val candidates = SwipeDecoder.decode(
+                                            rawPoints = points,
+                                            keyCenters = centers,
+                                            dictionary = predictionEngine,
+                                            previousWord = prevWord,
+                                        )
+                                        val best = candidates.firstOrNull() ?: return@launch
+                                        withContext(Dispatchers.Main) {
+                                            haptics.onKeyPress(swipeSettings, strong = false)
+                                            if (useInternalInput) {
+                                                val sep = if (internalInputText.isNotEmpty() && !internalInputText.endsWith(' ')) " " else ""
+                                                internalInputText += sep + best
+                                                internalInputRequest?.liveUpdate?.invoke(internalInputText)
+                                            } else {
+                                                inputSnapshot = inputController.onSwipeWordCommitted(
+                                                    word = best,
+                                                    bridge = inputBridge,
+                                                    settings = swipeSettings,
+                                                    onWordCommitted = { committed -> onWordCommitted(committed) },
+                                                )
+                                                suggestions = candidates.map { SuggestionItem(it) }
+                                                currentAutoCorrect = null
+                                            }
                                         }
                                     }
                                 },

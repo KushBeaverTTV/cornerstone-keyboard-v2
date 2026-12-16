@@ -41,6 +41,15 @@ class PredictionEngine {
     private val blacklist = HashSet<String>()
     private val learnedUnigrams = HashMap<String, Int>()
     private val learnedBigrams = HashMap<String, MutableMap<String, Int>>()
+    private var lengthBucketsDirty = false
+
+    /** Keep the per-length scan capped at the most frequent words; keeps fuzzy latency flat. */
+    private fun sortLengthBucketsLocked() {
+        for ((_, list) in lengthBuckets) {
+            list.sortByDescending { it.frequency }
+        }
+        lengthBucketsDirty = false
+    }
 
     @Volatile
     var isLoaded: Boolean = false
@@ -71,6 +80,7 @@ class PredictionEngine {
                 if (word.isEmpty()) continue
                 addDictionaryWordInternal(word, freq)
             }
+            sortLengthBucketsLocked()
             isLoaded = true
         }
     }
@@ -94,6 +104,7 @@ class PredictionEngine {
             prefixBuckets.getOrPut(p2) { mutableListOf() }.add(entry)
         }
         lengthBuckets.getOrPut(lower.length) { mutableListOf() }.add(entry)
+        lengthBucketsDirty = true
 
         val alphaOnly = lower.filter { it in 'a'..'z' }
         if (alphaOnly.length >= 2) {
@@ -204,17 +215,20 @@ class PredictionEngine {
         val exactEntry = synchronized(this) { entriesByLower[lower] }
         val isKnownExact = exactEntry != null && lower !in blacklist
 
-        // 3. Prefix completions
-        val prefixMatches = findPrefixMatches(lower, limit = 8)
+        // 3. Prefix completions (boosted by the previous word's bigram context)
+        val prefixMatches = findPrefixMatches(lower, limit = 8, prev = previousWord)
 
         // 4. Spatial fuzzy correction (when word isn't already a common exact match)
         val exactFreq = exactEntry?.frequency ?: 0L
         val isCommonExact = isKnownExact && exactFreq >= RARE_WORD_THRESHOLD
         val fuzzyMatches = if (lower.length >= 2 && !isCommonExact) {
-            findFuzzyMatches(lower, maxEditDist = if (lower.length <= 4) 1.6 else 2.2, limit = 6)
+            findFuzzyMatches(lower, maxEditDist = if (lower.length <= 4) 1.6 else 2.2, limit = 6, prev = previousWord)
         } else {
             emptyList()
         }
+
+        // 5. Split-word repair ("inthe" -> "in the") when the typed string is a run-together
+        val split = if (!isKnownExact && lower.length >= 4) findSplitCorrection(lower) else null
 
         val bestFuzzy = fuzzyMatches.firstOrNull()
         val hasPersonalPrefix = prefixMatches.any { it.word in personalWords }
@@ -233,6 +247,7 @@ class PredictionEngine {
         val autoCorrectWord = when {
             lower == "i" && autoCorrectEnabled -> "I"
             shouldAutoCorrect -> bestFuzzy.entry.word
+            autoCorrectEnabled && split != null && split.strong -> "${split.first.word} ${split.second.word}"
             else -> null
         }
 
@@ -266,6 +281,12 @@ class PredictionEngine {
                 ranked[fuzzy.entry.lower] = SuggestionItem(fuzzy.entry.word)
             }
         }
+        if (split != null && ranked.size < maxSuggestions) {
+            val splitText = "${split.first.word} ${split.second.word}"
+            if (splitText !in ranked) {
+                ranked[splitText] = SuggestionItem(splitText)
+            }
+        }
 
         return SuggestionResult(
             items = ranked.values.take(maxSuggestions),
@@ -295,7 +316,7 @@ class PredictionEngine {
         return out.take(limit)
     }
 
-    private fun findPrefixMatches(lowerPrefix: String, limit: Int): List<WordEntry> {
+    private fun findPrefixMatches(lowerPrefix: String, limit: Int, prev: String? = null): List<WordEntry> {
         val bucketKey = if (lowerPrefix.length >= 2) lowerPrefix.substring(0, 2) else lowerPrefix.substring(0, 1)
         val bucket = synchronized(this) { prefixBuckets[bucketKey]?.toList() } ?: return emptyList()
         return bucket
@@ -305,10 +326,41 @@ class PredictionEngine {
                 val learnedBoost = (learnedUnigrams[entry.lower] ?: 0) * 1.5
                 val exactBonus = if (entry.lower == lowerPrefix) 4.0 else 0.0
                 val lengthPenalty = (entry.lower.length - lowerPrefix.length) * 0.35
-                entry.logFreq + learnedBoost + exactBonus - lengthPenalty
+                entry.logFreq + learnedBoost + exactBonus + contextBoostFor(entry.lower, prev) - lengthPenalty
             }
             .take(limit)
             .toList()
+    }
+
+    /** Bigram context bonus (learned first, built-in fallback) like a real language model. */
+    fun contextBoostFor(lowerWord: String, prev: String?): Double {
+        val p = prev?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return 0.0
+        val learned = synchronized(this) {
+            learnedBigrams[p]?.keys?.any { it.lowercase() == lowerWord } == true
+        }
+        if (learned) return LEARNED_CONTEXT_BOOST
+        if (DEFAULT_BIGRAMS[p]?.contains(lowerWord) == true) return DEFAULT_CONTEXT_BOOST
+        return 0.0
+    }
+
+    private data class SplitCorrection(val first: WordEntry, val second: WordEntry, val strong: Boolean)
+
+    /** Split a run-together typing ("inthe") into the best two dictionary words ("in the"). */
+    private fun findSplitCorrection(lower: String): SplitCorrection? {
+        var best: SplitCorrection? = null
+        var bestScore = 0.0
+        for (i in 2 until lower.length - 1) {
+            val a = entriesByLower[lower.substring(0, i)] ?: continue
+            val b = entriesByLower[lower.substring(i)] ?: continue
+            if (a.lower in blacklist || b.lower in blacklist) continue
+            val score = a.logFreq + b.logFreq
+            if (score > bestScore) {
+                bestScore = score
+                val strong = a.frequency >= SPLIT_STRONG_MIN_FREQ && b.frequency >= SPLIT_STRONG_MIN_FREQ
+                best = SplitCorrection(a, b, strong)
+            }
+        }
+        return best
     }
 
     private data class FuzzyCandidate(
@@ -317,13 +369,14 @@ class PredictionEngine {
         val score: Double,
     )
 
-    private fun findFuzzyMatches(lowerInput: String, maxEditDist: Double, limit: Int): List<FuzzyCandidate> {
+    private fun findFuzzyMatches(lowerInput: String, maxEditDist: Double, limit: Int, prev: String? = null): List<FuzzyCandidate> {
         val len = lowerInput.length
         val candidatePool = synchronized(this) {
+            if (lengthBucketsDirty) sortLengthBucketsLocked()
             val pool = ArrayList<WordEntry>(2048)
             for (l in (len - 1).coerceAtLeast(1)..(len + 1)) {
                 val b = lengthBuckets[l] ?: continue
-                // Top frequent words in each length bucket keep per-keystroke latency < 3 ms
+                // Buckets are frequency-sorted, so the cap keeps the most likely corrections
                 val cap = min(b.size, 3200)
                 for (i in 0 until cap) {
                     val e = b[i]
@@ -345,8 +398,8 @@ class PredictionEngine {
             val dist = spatialDamerauLevenshtein(lowerInput, entry.lower, maxEditDist)
             if (dist <= maxEditDist) {
                 val learnedBoost = (learnedUnigrams[entry.lower] ?: 0) * 1.2
-                // Lower distance + higher frequency wins cleanly
-                val score = entry.logFreq + learnedBoost - dist * 5.8
+                // Lower distance + higher frequency + bigram context wins cleanly
+                val score = entry.logFreq + learnedBoost + contextBoostFor(entry.lower, prev) - dist * 5.8
                 results.add(FuzzyCandidate(entry, dist, score))
             }
         }
@@ -357,6 +410,9 @@ class PredictionEngine {
         private const val PERSONAL_WORD_FREQ = 35_000_000L
         private const val LEARNED_WORD_FREQ = 12_000_000L
         private const val RARE_WORD_THRESHOLD = 4_000L
+        private const val LEARNED_CONTEXT_BOOST = 2.5
+        private const val DEFAULT_CONTEXT_BOOST = 1.4
+        private const val SPLIT_STRONG_MIN_FREQ = 300_000L
 
         private val json = Json { ignoreUnknownKeys = true }
 
@@ -397,16 +453,20 @@ class PredictionEngine {
          *  - Adjacent-key substitution: 0.48
          *  - Adjacent character transposition ("teh" -> "the"): 0.55
          *  - Non-adjacent substitution / insertion / deletion: 1.0
+         *
+         * Three rolling rows (transposition needs row i-2) instead of a full
+         * matrix: identical results, ~10x less allocation per candidate.
          */
         fun spatialDamerauLevenshtein(a: String, b: String, cutoff: Double = 3.0): Double {
             val m = a.length
             val n = b.length
             if (abs(m - n) > cutoff + 0.5) return cutoff + 1.0
-            val dp = Array(m + 1) { DoubleArray(n + 1) }
-            for (i in 0..m) dp[i][0] = i.toDouble()
-            for (j in 0..n) dp[0][j] = j.toDouble()
+            var prev2 = DoubleArray(n + 1)
+            var prev1 = DoubleArray(n + 1) { j -> j.toDouble() }
+            var cur = DoubleArray(n + 1)
 
             for (i in 1..m) {
+                cur[0] = i.toDouble()
                 var rowMin = Double.MAX_VALUE
                 for (j in 1..n) {
                     val ca = a[i - 1]
@@ -419,18 +479,22 @@ class PredictionEngine {
                     val insCost = if (j > 1 && b[j - 1] == b[j - 2]) 0.62 else 1.0
                     val delCost = if (i > 1 && a[i - 1] == a[i - 2]) 0.62 else 1.0
                     var best = min(
-                        min(dp[i - 1][j] + delCost, dp[i][j - 1] + insCost),
-                        dp[i - 1][j - 1] + subCost,
+                        min(prev1[j] + delCost, cur[j - 1] + insCost),
+                        prev1[j - 1] + subCost,
                     )
                     if (i > 1 && j > 1 && ca == b[j - 2] && a[i - 2] == cb) {
-                        best = min(best, dp[i - 2][j - 2] + 0.55)
+                        best = min(best, prev2[j - 2] + 0.55)
                     }
-                    dp[i][j] = best
+                    cur[j] = best
                     if (best < rowMin) rowMin = best
                 }
                 if (rowMin > cutoff) return cutoff + 1.0
+                val tmp = prev2
+                prev2 = prev1
+                prev1 = cur
+                cur = tmp
             }
-            return dp[m][n]
+            return prev1[n]
         }
 
         private val CONTRACTION_MAP: Map<String, String> = mapOf(
