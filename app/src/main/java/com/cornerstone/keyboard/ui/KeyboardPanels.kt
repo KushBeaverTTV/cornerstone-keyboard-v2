@@ -460,8 +460,8 @@ fun ActionBarStrip(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 favs.take(5).forEach { toolId ->
-                                    val (icon, panel) = favoriteToolMapping(toolId)
-                                    QuickStripTool(icon, palette) { onTogglePanel(panel) }
+                                    val panel = favoriteToolPanel(toolId)
+                                    QuickStripTool(toolId, palette) { onTogglePanel(panel) }
                                 }
                             }
                         }
@@ -638,16 +638,16 @@ private fun FlowWaveformIcon(tint: Color, modifier: Modifier = Modifier) {
     }
 }
 
-private fun favoriteToolMapping(id: String): Pair<String, ActivePanel> = when (id) {
-    "emoji" -> "☺" to ActivePanel.EMOJI
-    "clipboard" -> "📋" to ActivePanel.CLIPBOARD
-    "text_edit" -> "↔" to ActivePanel.TEXT_EDIT
-    "themes" -> "🎨" to ActivePanel.THEMES
-    "resize" -> "⤢" to ActivePanel.RESIZE
-    "device" -> "🎛" to ActivePanel.DEVICE
-    "expansions" -> "⚡" to ActivePanel.EXPANSIONS
-    "gif" -> "🎞" to ActivePanel.GIF
-    else -> "📋" to ActivePanel.CLIPBOARD
+private fun favoriteToolPanel(id: String): ActivePanel = when (id) {
+    "emoji" -> ActivePanel.EMOJI
+    "clipboard" -> ActivePanel.CLIPBOARD
+    "text_edit" -> ActivePanel.TEXT_EDIT
+    "themes" -> ActivePanel.THEMES
+    "resize" -> ActivePanel.RESIZE
+    "device" -> ActivePanel.DEVICE
+    "expansions" -> ActivePanel.EXPANSIONS
+    "gif" -> ActivePanel.GIF
+    else -> ActivePanel.CLIPBOARD
 }
 
 @Composable
@@ -685,15 +685,119 @@ private fun SuggestionChip(
 }
 
 @Composable
-private fun QuickStripTool(icon: String, palette: KeyboardPalette, onClick: () -> Unit) {
+private fun QuickStripTool(toolId: String, palette: KeyboardPalette, onClick: () -> Unit) {
+    val tint = palette.keyText.copy(alpha = 0.76f)
     Box(
         modifier = Modifier
-            .size(36.dp)
+            .size(34.dp)
             .clip(RoundedCornerShape(9.dp))
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(icon, color = palette.keyText, fontSize = 17.sp)
+        when (toolId) {
+            "clipboard" -> ClipboardVectorIcon(tint = tint, modifier = Modifier.size(18.dp))
+            "text_edit" -> TextEditVectorIcon(tint = tint, modifier = Modifier.size(19.dp))
+            "themes" -> ThemePaletteVectorIcon(tint = tint, modifier = Modifier.size(18.dp))
+            "resize" -> ResizeVectorIcon(tint = tint, modifier = Modifier.size(18.dp))
+            "device" -> SlidersVectorIcon(tint = tint, modifier = Modifier.size(18.dp))
+            "expansions" -> BoltVectorIcon(tint = tint, modifier = Modifier.size(18.dp))
+            "gif" -> Text("GIF", color = tint, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+            "emoji" -> EmojiMiniVectorIcon(tint = tint, modifier = Modifier.size(18.dp))
+            else -> ClipboardVectorIcon(tint = tint, modifier = Modifier.size(18.dp))
+        }
+    }
+}
+
+@Composable
+private fun TextEditVectorIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val sw = 1.65.dp.toPx()
+        val cy = size.height / 2f
+        val pad = size.width * 0.12f
+        val head = size.width * 0.20f
+        // Center I-beam cursor
+        drawLine(tint, Offset(size.width / 2f, size.height * 0.16f), Offset(size.width / 2f, size.height * 0.84f), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        // Left & right arrows
+        drawLine(tint, Offset(pad, cy), Offset(size.width * 0.36f, cy), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        drawLine(tint, Offset(pad + head, cy - head), Offset(pad, cy), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        drawLine(tint, Offset(pad + head, cy + head), Offset(pad, cy), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        drawLine(tint, Offset(size.width * 0.64f, cy), Offset(size.width - pad, cy), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        drawLine(tint, Offset(size.width - pad - head, cy - head), Offset(size.width - pad, cy), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        drawLine(tint, Offset(size.width - pad - head, cy + head), Offset(size.width - pad, cy), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+    }
+}
+
+@Composable
+private fun ThemePaletteVectorIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val sw = 1.6.dp.toPx()
+        val r = size.minDimension * 0.44f
+        drawCircle(tint, radius = r, center = Offset(size.width / 2f, size.height / 2f), style = androidx.compose.ui.graphics.drawscope.Stroke(sw))
+        val dotR = 1.45.dp.toPx()
+        drawCircle(tint, dotR, Offset(size.width * 0.34f, size.height * 0.44f))
+        drawCircle(tint, dotR, Offset(size.width * 0.50f, size.height * 0.30f))
+        drawCircle(tint, dotR, Offset(size.width * 0.66f, size.height * 0.44f))
+        drawCircle(tint, dotR, Offset(size.width * 0.56f, size.height * 0.66f))
+    }
+}
+
+@Composable
+private fun ResizeVectorIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val sw = 1.65.dp.toPx()
+        val p = size.width * 0.16f
+        val e = size.width - p
+        val arm = size.width * 0.24f
+        // Diagonal line + two corner arrowheads
+        drawLine(tint, Offset(p, e), Offset(e, p), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        drawLine(tint, Offset(e - arm, p), Offset(e, p), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        drawLine(tint, Offset(e, p), Offset(e, p + arm), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        drawLine(tint, Offset(p, e - arm), Offset(p, e), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        drawLine(tint, Offset(p, e), Offset(p + arm, e), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+    }
+}
+
+@Composable
+private fun SlidersVectorIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val sw = 1.6.dp.toPx()
+        val r = 2.2.dp.toPx()
+        val ys = floatArrayOf(size.height * 0.24f, size.height * 0.50f, size.height * 0.76f)
+        val ks = floatArrayOf(size.width * 0.34f, size.width * 0.68f, size.width * 0.44f)
+        for (i in 0..2) {
+            drawLine(tint, Offset(size.width * 0.12f, ys[i]), Offset(size.width * 0.88f, ys[i]), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+            drawCircle(tint, r, Offset(ks[i], ys[i]))
+        }
+    }
+}
+
+@Composable
+private fun BoltVectorIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val p = androidx.compose.ui.graphics.Path().apply {
+            moveTo(size.width * 0.56f, size.height * 0.08f)
+            lineTo(size.width * 0.22f, size.height * 0.54f)
+            lineTo(size.width * 0.48f, size.height * 0.54f)
+            lineTo(size.width * 0.42f, size.height * 0.92f)
+            lineTo(size.width * 0.78f, size.height * 0.44f)
+            lineTo(size.width * 0.52f, size.height * 0.44f)
+            close()
+        }
+        drawPath(p, color = tint)
+    }
+}
+
+@Composable
+private fun EmojiMiniVectorIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val sw = 1.6.dp.toPx()
+        val r = size.minDimension * 0.44f
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        drawCircle(tint, r, Offset(cx, cy), style = androidx.compose.ui.graphics.drawscope.Stroke(sw))
+        drawCircle(tint, 1.15.dp.toPx(), Offset(cx - r * 0.34f, cy - r * 0.16f))
+        drawCircle(tint, 1.15.dp.toPx(), Offset(cx + r * 0.34f, cy - r * 0.16f))
+        drawArc(tint, 24f, 132f, false, Offset(cx - r * 0.46f, cy - r * 0.20f), Size(r * 0.92f, r * 0.72f), style = androidx.compose.ui.graphics.drawscope.Stroke(sw, cap = androidx.compose.ui.graphics.StrokeCap.Round))
     }
 }
 

@@ -1,7 +1,9 @@
 package com.cornerstone.keyboard.ui
 
+import android.content.res.Configuration
 import android.graphics.Paint
 import android.graphics.Typeface
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -370,14 +372,18 @@ private fun KeyGridSurface(
         layout.rows.size >= 5 &&
         layout.rows.firstOrNull()?.keys?.all { it.role == KeyRole.NUMBER } == true
 
-    // Proportional row heights: number row is ~72% height (Gboard proportion), letter rows stay tall & comfy
-    val totalHeightDp = remember(layout.page, layout.rows.size, hasCompactNumberRow, settings.keyboardHeightScale) {
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val landscapeFactor = if (isLandscape) 0.76f else 1.0f
+
+    // Proportional row heights: number row is ~72% height (Gboard proportion), letter rows stay tall & comfy,
+    // and landscape compacts gracefully so the text field remains visible above the keyboard.
+    val totalHeightDp = remember(layout.page, layout.rows.size, hasCompactNumberRow, settings.keyboardHeightScale, landscapeFactor) {
         val baseHeight = when {
             layout.page == KeyboardPage.NUMPAD || layout.page == KeyboardPage.PHONE -> 56f * layout.rows.size + 14f
             hasCompactNumberRow -> (38f + 53f * (layout.rows.size - 1)) + 16f
             else -> (56f * layout.rows.size) + 14f
         }
-        (baseHeight * settings.keyboardHeightScale).dp
+        (baseHeight * landscapeFactor * settings.keyboardHeightScale).dp
     }
 
     // Read ONLY inside Canvas draw scope -> zero recompositions on press/release!
@@ -494,9 +500,9 @@ private fun KeyGridSurface(
         val punctTextSizePx = with(density) { 22.sp.toPx() }
         val smallLabelSizePx = with(density) { 13.5.sp.toPx() }
         val spaceLabelSizePx = with(density) { 12.sp.toPx() }
-        val hintTextSizePx = with(density) { 9.5.sp.toPx() }
-        val hintPadEndPx = with(density) { 5.5.dp.toPx() }
-        val hintPadTopPx = with(density) { 3.5.dp.toPx() }
+        val hintTextSizePx = with(density) { 10.5.sp.toPx() }
+        val hintPadEndPx = with(density) { 6.dp.toPx() }
+        val hintPadTopPx = with(density) { 4.dp.toPx() }
         val hintLetterShiftPx = with(density) { 1.8.dp.toPx() }
 
         Box(
