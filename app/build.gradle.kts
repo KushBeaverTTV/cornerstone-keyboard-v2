@@ -41,6 +41,15 @@ android {
         buildConfigField("String", "PC_DICTATION_TOKEN", propString("PC_DICTATION_TOKEN"))
     }
 
+    signingConfigs {
+        // This PC has several debug keys and Gradle picks one by environment. Android only updates an
+        // app in place (keeping its settings) when the key matches, so always use the one it was installed with.
+        getByName("debug") {
+            val installedKey = File(System.getProperty("user.home"), ".android/debug.keystore")
+            if (installedKey.exists()) storeFile = installedKey
+        }
+    }
+
     buildTypes {
         debug {
             isMinifyEnabled = false
