@@ -582,6 +582,12 @@ private fun TypingTab(
         ToggleRow("Spatial autocorrect", settings.autoCorrect, palette) { scope.launch { prefsStore.set(PrefKeys.AUTO_CORRECT, it) } }
         ToggleRow("Smart key-hit boosting (dictionary-aware edges)", settings.smartKeyHitBoost, palette) { scope.launch { prefsStore.set(PrefKeys.SMART_KEY_HIT_BOOST, it) } }
         ToggleRow("Swipe / glide typing", settings.swipeTyping, palette) { scope.launch { prefsStore.set(PrefKeys.SWIPE_TYPING, it) } }
+        Text(
+            "On-device neural swipe decoding powered by FUTO Swipe (100% offline, never leaves your phone).",
+            color = palette.keyHintText,
+            fontSize = 11.sp,
+            modifier = Modifier.padding(bottom = 4.dp),
+        )
         ToggleRow("Spacebar swipe cursor control", settings.spacebarCursorControl, palette) { scope.launch { prefsStore.set(PrefKeys.SPACEBAR_CURSOR, it) } }
         ToggleRow("Backspace swipe word delete", settings.backspaceSwipeDelete, palette) { scope.launch { prefsStore.set(PrefKeys.BACKSPACE_SWIPE_DELETE, it) } }
         ToggleRow("On-device Qwen LM judge (experimental, ~550 MB RAM)", settings.onDeviceLmEnabled, palette) { scope.launch { prefsStore.set(PrefKeys.ON_DEVICE_LM_ENABLED, it) } }
@@ -660,23 +666,49 @@ private fun DictationTab(
         }
     }
 
-    SectionCard("WISPR FLOW LINK", palette) {
+    SectionCard("WISPR FLOW", palette) {
         StatusRow("Wispr Flow installed", wisprDiag.installed, palette)
-        StatusRow("Cornerstone Wispr Link active", wisprDiag.bridgeConnected, palette)
+        StatusRow("Wispr accessibility enabled", wisprDiag.wisprAccessibilityEnabled, palette)
+        StatusRow("Legacy link connected (optional)", wisprDiag.bridgeConnected, palette)
         Spacer(Modifier.height(6.dp))
-        Button(
-            onClick = { WisprFlowBridge.openAccessibilitySettings(context); onRefresh() },
-            colors = ButtonDefaults.buttonColors(containerColor = palette.actionKeySurface, contentColor = palette.actionKeyText),
-            modifier = Modifier.fillMaxWidth(),
-        ) { Text("Open Accessibility Settings") }
+        Text(
+            "Wispr accessibility is required. When enabled, Flow uses Wispr's exported bubble link (verified on Wispr 2.9.1) or your custom intent; otherwise Cornerstone opens Wispr setup. Wispr may show its home screen first: go back to your text field, then tap the Flow Bubble. Cornerstone never claims dictation is listening without confirmation.",
+            color = palette.keyHintText,
+            fontSize = 12.sp,
+        )
+        Spacer(Modifier.height(8.dp))
+        ToggleRow(
+            label = "Legacy floating-bubble tap (Accessibility)",
+            checked = settings.wisprLegacyBubbleTap,
+            palette = palette,
+        ) { enabled ->
+            scope.launch { prefsStore.set(PrefKeys.WISPR_LEGACY_BUBBLE_TAP, enabled) }
+        }
+        if (settings.wisprLegacyBubbleTap) {
+            Text(
+                "Optional and unverified: Android Accessibility may expose window metadata. Only enable this if you accept that trade-off; Cornerstone targets only a live compact Wispr overlay.",
+                color = palette.keyHintText,
+                fontSize = 11.sp,
+            )
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(
+                onClick = { WisprFlowBridge.openAccessibilitySettings(context); onRefresh() },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Open Accessibility Settings") }
+        }
         Spacer(Modifier.height(8.dp))
         OutlinedTextField(
             value = customAction,
             onValueChange = { customAction = it; scope.launch { prefsStore.set(PrefKeys.WISPR_CUSTOM_ACTION, it) } },
-            label = { Text("Optional direct Wispr intent action") },
+            label = { Text("Verified direct Wispr intent action (optional)") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
+        Spacer(Modifier.height(6.dp))
+        OutlinedButton(
+            onClick = { WisprFlowBridge.openWisprApp(context) },
+            modifier = Modifier.fillMaxWidth(),
+        ) { Text("Open Wispr Flow") }
     }
 
     SectionCard("PC QUALITY DICTATION BRIDGE (AUTO-PAIRED)", palette) {

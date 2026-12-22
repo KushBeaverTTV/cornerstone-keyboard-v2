@@ -1,6 +1,7 @@
 package com.cornerstone.keyboard
 
 import com.cornerstone.keyboard.data.KeyboardSettings
+import com.cornerstone.keyboard.ime.EditorSnapshot
 import com.cornerstone.keyboard.ime.InputBridge
 import com.cornerstone.keyboard.ime.InputController
 import com.cornerstone.keyboard.layout.FieldContext
@@ -14,7 +15,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-private class FakeInputBridge(initialText: String = "") : InputBridge {
+private open class FakeInputBridge(initialText: String = "") : InputBridge {
     private val buf = StringBuilder(initialText)
     var cursor: Int = initialText.length
     private var composingStart: Int = -1
@@ -34,6 +35,17 @@ private class FakeInputBridge(initialText: String = "") : InputBridge {
     }
 
     override fun getSelectedText(): String? = null
+
+    override fun captureEditorSnapshot(): EditorSnapshot = EditorSnapshot.create(
+        selectionStart = cursor,
+        selectionEnd = cursor,
+        textBefore = getTextBeforeCursor(80),
+        textAfter = getTextAfterCursor(80),
+        extractedText = fullText,
+        extractedStartOffset = 0,
+        extractedPartialStartOffset = -1,
+        extractedPartialEndOffset = -1,
+    )
 
     override fun commitText(text: String, newCursorPosition: Int) {
         if (composingStart >= 0) {
@@ -220,6 +232,72 @@ class InputControllerTest {
     }
 
     @Test
+    fun autocorrectCommittedWithPunctuationOrEnterHasOneTapUndo() {
+        val punctuationBridge = FakeInputBridge()
+        val punctuationCtrl = InputController()
+        val settings = KeyboardSettings(autoCorrect = true, autoCapitalize = false)
+        punctuationCtrl.onStartField(punctuationBridge, FieldContext.NORMAL, ImeActionKind.ENTER, false, settings)
+        "teh".forEach { punctuationCtrl.onKeyPressed(key(it.toString()), punctuationBridge, settings) }
+        punctuationCtrl.onKeyPressed(
+            KeySpec(id = "period", label = ".", output = ".", role = KeyRole.PUNCTUATION),
+            punctuationBridge,
+            settings,
+            autoCorrectCandidate = "the",
+        )
+        assertEquals("the.", punctuationBridge.fullText)
+        punctuationCtrl.onKeyPressed(bkspKey, punctuationBridge, settings)
+        assertEquals("teh", punctuationBridge.fullText)
+        assertEquals("teh", punctuationCtrl.snapshot.composingWord)
+
+        val enterBridge = FakeInputBridge()
+        val enterCtrl = InputController()
+        enterCtrl.onStartField(enterBridge, FieldContext.NORMAL, ImeActionKind.ENTER, false, settings)
+        "teh".forEach { enterCtrl.onKeyPressed(key(it.toString()), enterBridge, settings) }
+        enterCtrl.onKeyPressed(
+            KeySpec(id = "enter", label = "↵", output = "", role = KeyRole.ENTER),
+            enterBridge,
+            settings,
+            autoCorrectCandidate = "the",
+        )
+        assertEquals("the\n", enterBridge.fullText)
+        enterCtrl.onKeyPressed(bkspKey, enterBridge, settings)
+        assertEquals("teh", enterBridge.fullText)
+        assertEquals("teh", enterCtrl.snapshot.composingWord)
+    }
+
+    @Test
+    fun punctuationTightensAfterSuggestionEvenFollowingAnEarlierSpace() {
+        val bridge = FakeInputBridge("earlier ")
+        val ctrl = InputController()
+        val settings = KeyboardSettings(autoCorrect = true, autoCapitalize = false)
+        ctrl.onStartField(bridge, FieldContext.NORMAL, ImeActionKind.ENTER, false, settings)
+        "hell".forEach { ctrl.onKeyPressed(key(it.toString()), bridge, settings) }
+        ctrl.onSuggestionPicked("hello", bridge, settings)
+        ctrl.onKeyPressed(
+            KeySpec(id = "period", label = ".", output = ".", role = KeyRole.PUNCTUATION),
+            bridge,
+            settings,
+        )
+        assertEquals("earlier hello. ", bridge.fullText)
+    }
+
+    @Test
+    fun startingAnotherFieldResetsDoubleSpaceAndShiftTiming() {
+        var now = 1_000L
+        val ctrl = InputController(clockMs = { now })
+        val settings = KeyboardSettings(doubleSpacePeriod = true, autoCapitalize = false)
+        val firstBridge = FakeInputBridge()
+        ctrl.onStartField(firstBridge, FieldContext.NORMAL, ImeActionKind.ENTER, false, settings)
+        ctrl.onKeyPressed(spaceKey, firstBridge, settings)
+
+        now += 100L
+        val secondBridge = FakeInputBridge("word ")
+        ctrl.onStartField(secondBridge, FieldContext.NORMAL, ImeActionKind.ENTER, false, settings)
+        ctrl.onKeyPressed(spaceKey, secondBridge, settings)
+        assertEquals("word  ", secondBridge.fullText)
+    }
+
+    @Test
     fun retroactiveContextRepairFixesPreviousWordAndSupportsOneTapUndo() {
         val bridge = FakeInputBridge("What are you even taking ")
         val ctrl = InputController()
@@ -241,4 +319,211 @@ class InputControllerTest {
         ctrl.onKeyPressed(bkspKey, bridge, settings)
         assertEquals("What are you even taking about ", bridge.fullText)
     }
+
+    @Test
+    fun swipeAlternativeReplacesCommittedWordAndSupportsOneTapUndo() {
+        val bridge = FakeInputBridge("say ")
+        val ctrl = InputController()
+        val settings = KeyboardSettings(autoCapitalize = false)
+        ctrl.onStartField(bridge, FieldContext.NORMAL, ImeActionKind.ENTER, false, settings)
+        ctrl.onSwipeWordCommitted("hello", bridge, settings)
+        assertEquals("say hello", bridge.fullText)
+
+        var replacement: String? = null
+        ctrl.onSuggestionPicked(
+            word = "world",
+            bridge = bridge,
+            settings = settings,
+            onSwipeReplaced = { replacement = it },
+        )
+        assertEquals("say world ", bridge.fullText)
+        assertEquals("world", replacement)
+
+        ctrl.onKeyPressed(bkspKey, bridge, settings)
+        assertEquals("say hello", bridge.fullText)
+    }
+
+    @Test
+    fun swipeAlternativePreservesLeadingSpaceAndSentenceCasing() {
+        val bridge = FakeInputBridge("say")
+        val ctrl = InputController()
+        val settings = KeyboardSettings(autoCapitalize = false)
+        ctrl.onStartField(bridge, FieldContext.NORMAL, ImeActionKind.ENTER, false, settings)
+        ctrl.onSwipeWordCommitted("hello", bridge, settings)
+        ctrl.onSuggestionPicked("world", bridge, settings)
+        assertEquals("say world ", bridge.fullText)
+        ctrl.onKeyPressed(bkspKey, bridge, settings)
+        assertEquals("say hello", bridge.fullText)
+
+        val sentenceBridge = FakeInputBridge()
+        val sentenceCtrl = InputController()
+        val sentenceSettings = KeyboardSettings(autoCapitalize = true)
+        sentenceCtrl.onStartField(sentenceBridge, FieldContext.NORMAL, ImeActionKind.ENTER, false, sentenceSettings)
+        sentenceCtrl.onSwipeWordCommitted("hi", sentenceBridge, sentenceSettings)
+        assertEquals("Hi", sentenceBridge.fullText)
+        sentenceCtrl.onSuggestionPicked("hello", sentenceBridge, sentenceSettings)
+        assertEquals("Hello ", sentenceBridge.fullText)
+    }
+
+    @Test
+    fun swipeAlternativeDoesNotEmitLearningCallbackInPrivateFields() {
+        val bridge = FakeInputBridge()
+        val ctrl = InputController()
+        val settings = KeyboardSettings(autoCapitalize = false)
+        ctrl.onStartField(bridge, FieldContext.PASSWORD, ImeActionKind.DONE, false, settings)
+        ctrl.onSwipeWordCommitted("secret", bridge, settings)
+        var learningCalls = 0
+        ctrl.onSuggestionPicked(
+            word = "other",
+            bridge = bridge,
+            settings = settings,
+            onSwipeReplaced = { learningCalls++ },
+        )
+        assertEquals("other ", bridge.fullText)
+        assertEquals(0, learningCalls)
+    }
+
+    @Test
+    fun midFieldPrivacyToggleGatesSwipeAlternativeAndLearningCallbacks() {
+        val bridge = FakeInputBridge()
+        val ctrl = InputController()
+        val normalSettings = KeyboardSettings(autoCapitalize = false, incognitoMode = false)
+        ctrl.onStartField(bridge, FieldContext.NORMAL, ImeActionKind.ENTER, false, normalSettings)
+
+        var initialLearningCalls = 0
+        ctrl.onSwipeWordCommitted(
+            word = "hello",
+            bridge = bridge,
+            settings = normalSettings,
+            onWordCommitted = { initialLearningCalls++ },
+        )
+        assertEquals(1, initialLearningCalls)
+
+        // Simulate the service's mid-field incognito toggle before any further controller work.
+        val privateSettings = normalSettings.copy(incognitoMode = true)
+        ctrl.syncPrivacy(isPrivateField = true, isSensitiveField = false)
+        var privateSwipeLearningCalls = 0
+        val privateResult = ctrl.onSwipeWordCommitted(
+            word = "world",
+            bridge = bridge,
+            settings = privateSettings,
+            onWordCommitted = { privateSwipeLearningCalls++ },
+        )
+        assertTrue(privateResult.wrote)
+        assertTrue(privateResult.snapshot.isPrivateField)
+        assertEquals(0, privateSwipeLearningCalls)
+
+        var privateAlternativeLearningCalls = 0
+        val afterAlternative = ctrl.onSuggestionPicked(
+            word = "there",
+            bridge = bridge,
+            settings = privateSettings,
+            onSwipeReplaced = { privateAlternativeLearningCalls++ },
+        )
+        assertTrue(afterAlternative.isPrivateField)
+        assertEquals(0, privateAlternativeLearningCalls)
+        assertEquals("hello there ", bridge.fullText)
+    }
+
+    @Test
+    fun staleSwipeIsRejectedAtFinalPreWriteGuardWithoutLearning() {
+        val bridge = FakeInputBridge("say ")
+        val ctrl = InputController()
+        val settings = KeyboardSettings(autoCapitalize = false)
+        ctrl.onStartField(bridge, FieldContext.NORMAL, ImeActionKind.ENTER, false, settings)
+        var guardCalls = 0
+        var learningCalls = 0
+
+        val result = ctrl.onSwipeWordCommitted(
+            word = "hello",
+            bridge = bridge,
+            settings = settings,
+            onWordCommitted = { learningCalls++ },
+            beforeCommit = {
+                guardCalls++
+                guardCalls == 1
+            },
+        )
+
+        assertEquals(2, guardCalls)
+        assertFalse(result.wrote)
+        assertEquals("say ", bridge.fullText)
+        assertEquals(0, learningCalls)
+    }
+
+    @Test
+    fun letterTapAfterSwipeAutoInsertsSpaceWhilePunctuationStaysTight() {
+        val bridge = FakeInputBridge()
+        val ctrl = InputController()
+        val settings = KeyboardSettings(autoCapitalize = false)
+        ctrl.onStartField(bridge, FieldContext.NORMAL, ImeActionKind.ENTER, false, settings)
+        ctrl.onSwipeWordCommitted("hello", bridge, settings)
+        assertEquals("hello", bridge.fullText)
+        ctrl.onKeyPressed(key("w"), bridge, settings)
+        ctrl.onKeyPressed(key("o"), bridge, settings)
+        assertEquals("hello wo", bridge.fullText)
+
+        val pBridge = FakeInputBridge()
+        val pCtrl = InputController()
+        pCtrl.onStartField(pBridge, FieldContext.NORMAL, ImeActionKind.ENTER, false, settings)
+        pCtrl.onSwipeWordCommitted("hello", pBridge, settings)
+        pCtrl.onKeyPressed(KeySpec(id = "period", label = ".", output = ".", role = KeyRole.PUNCTUATION), pBridge, settings)
+        assertEquals("hello.", pBridge.fullText)
+    }
+
+    @Test
+    fun nonComposingTailWordAutocorrectsAndUndoPreventsRepeatLoop() {
+        val bridge = FakeInputBridge("hello teh")
+        val ctrl = InputController()
+        val settings = KeyboardSettings(autoCapitalize = false, autoCorrect = true)
+        ctrl.onStartField(bridge, FieldContext.NORMAL, ImeActionKind.ENTER, false, settings)
+        // Composing word is empty (simulating Facebook/React/WebView stripping composing span)
+        assertEquals("", ctrl.snapshot.composingWord)
+
+        ctrl.onKeyPressed(
+            KeySpec(id = "space", label = " ", output = " ", role = KeyRole.SPACE),
+            bridge,
+            settings,
+            autoCorrectCandidate = "the",
+        )
+        assertEquals("hello the ", bridge.fullText)
+
+        // One-tap Backspace undoes back to "teh"
+        ctrl.onKeyPressed(KeySpec(id = "bksp", label = "⌫", output = "", role = KeyRole.BACKSPACE), bridge, settings)
+        assertEquals("hello teh", bridge.fullText)
+
+        // Pressing Space again must NOT re-autocorrect the exact word the user just undid!
+        ctrl.onKeyPressed(
+            KeySpec(id = "space", label = " ", output = " ", role = KeyRole.SPACE),
+            bridge,
+            settings,
+            autoCorrectCandidate = "the",
+        )
+        assertEquals("hello teh ", bridge.fullText)
+    }
+
+    @Test
+    fun asyncContextFallbackEditorStillRecordsSwipeCommit() {
+        val staleContext = com.cornerstone.keyboard.ime.EditorSnapshot.createContextFallback(
+            textBefore = "hey ",
+            textAfter = "",
+            hasSelection = false,
+        )
+        val committed = mutableListOf<String>()
+        val asyncBridge = object : FakeInputBridge("hey ") {
+            override fun captureEditorSnapshot(): com.cornerstone.keyboard.ime.EditorSnapshot = staleContext
+            override fun commitText(text: String, newCursorPosition: Int) {
+                committed.add(text)
+            }
+        }
+        val ctrl = InputController()
+        val settings = KeyboardSettings(autoCapitalize = false)
+        ctrl.onStartField(asyncBridge, FieldContext.NORMAL, ImeActionKind.ENTER, false, settings)
+
+        val result = ctrl.onSwipeWordCommitted("hello", asyncBridge, settings)
+        assertTrue(result.wrote)
+        assertEquals(listOf("hello"), committed)
+        assertEquals(null, result.postWriteSnapshot)
+    }
+
 }

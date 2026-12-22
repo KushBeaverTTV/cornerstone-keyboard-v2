@@ -9,10 +9,10 @@ import kotlin.math.ln
 import kotlin.math.min
 
 data class WordEntry(
-    val word: String,
+    var word: String,
     val lower: String,
-    val frequency: Long,
-    val logFreq: Double,
+    var frequency: Long,
+    var logFreq: Double,
 )
 
 data class SuggestionItem(
@@ -59,11 +59,15 @@ class PredictionEngine {
     private val bigramTopFollowers = HashMap<String, List<BigramTarget>>(8192)
 
     private val personalWords = LinkedHashSet<String>()
+    private val personalWordsLower = HashSet<String>()
     private val blacklist = HashSet<String>()
     private val learnedUnigrams = HashMap<String, Int>()
     private val learnedBigrams = HashMap<String, MutableMap<String, Int>>()
 
     private var bucketsDirty = false
+    private val dirtyPrefixBuckets = HashSet<String>()
+    private val dirtyLengthBuckets = HashSet<Int>()
+    private val dirtyStartEndBuckets = HashSet<Int>()
 
     // Thread-local reusable DP scratch rows — zero heap allocations inside hot scoring loops.
     private val dpScratch = ThreadLocal.withInitial {
@@ -72,6 +76,10 @@ class PredictionEngine {
 
     @Volatile
     var isLoaded: Boolean = false
+        private set
+
+    @Volatile
+    var vocabularyVersion: Long = 0L
         private set
 
     fun loadFromAssets(
@@ -102,20 +110,25 @@ class PredictionEngine {
             deleteIndex.clear()
             bigramsMap.clear()
             bigramTopFollowers.clear()
+            dirtyPrefixBuckets.clear()
+            dirtyLengthBuckets.clear()
+            dirtyStartEndBuckets.clear()
+            bucketsDirty = false
 
-            var loadedCount = 0
             for (raw in lines) {
                 val tab = raw.indexOf('\t')
                 if (tab <= 0) continue
                 val word = raw.substring(0, tab).trim()
                 val freq = raw.substring(tab + 1).trim().toLongOrNull() ?: continue
                 if (word.isEmpty()) continue
-                addDictionaryWordInternal(word, freq, indexDeletes = loadedCount < SYMSPELL_INDEX_CAP)
-                loadedCount++
+                // Index the full vocabulary: truncating by frequency rank made every rare-word
+                // one-delete typo invisible to fuzzy recall, regardless of the typed evidence.
+                addDictionaryWordInternal(word, freq, indexDeletes = true)
             }
-            sortAllBucketsLocked()
+            sortDirtyBucketsLocked()
             loadBigramsLocked(bigramLines)
             isLoaded = true
+            vocabularyVersion++
         }
     }
 
@@ -153,23 +166,47 @@ class PredictionEngine {
         }
     }
 
-    private fun sortAllBucketsLocked() {
-        for ((_, list) in lengthBuckets) {
-            list.sortByDescending { it.frequency }
+    private fun sortDirtyBucketsLocked() {
+        for (key in dirtyLengthBuckets) {
+            lengthBuckets[key]?.sortByDescending { it.frequency }
         }
-        for ((_, list) in prefixBuckets) {
-            list.sortByDescending { it.frequency }
+        for (key in dirtyPrefixBuckets) {
+            prefixBuckets[key]?.sortByDescending { it.frequency }
         }
-        for ((_, list) in deleteIndex) {
-            if (list.size > 1) list.sortByDescending { it.frequency }
+        for (key in dirtyStartEndBuckets) {
+            startEndBuckets[key]?.sortByDescending { it.frequency }
         }
+        dirtyLengthBuckets.clear()
+        dirtyPrefixBuckets.clear()
+        dirtyStartEndBuckets.clear()
+        // deleteIndex is only a candidate source; fuzzy results are score-sorted later.
         bucketsDirty = false
+    }
+
+    private fun markBucketsDirtyLocked(lower: String) {
+        bucketsDirty = true
+        dirtyPrefixBuckets.add(lower.substring(0, 1))
+        if (lower.length >= 2) dirtyPrefixBuckets.add(lower.substring(0, 2))
+        dirtyLengthBuckets.add(lower.length)
+        val alphaOnly = lower.filter { it in 'a'..'z' }
+        if (alphaOnly.length >= 2) {
+            dirtyStartEndBuckets.add(startEndKey(alphaOnly.first(), alphaOnly.last()))
+        }
     }
 
     private fun addDictionaryWordInternal(word: String, freq: Long, indexDeletes: Boolean = true) {
         val lower = word.lowercase()
         val existing = entriesByLower[lower]
-        if (existing != null && existing.frequency >= freq) return
+        if (existing != null) {
+            if (existing.frequency >= freq) return
+            // All buckets hold this same object. Update it in place instead of appending a
+            // duplicate every time a personal word or learned word is promoted.
+            existing.word = word
+            existing.frequency = freq
+            existing.logFreq = ln(freq.coerceAtLeast(1L).toDouble() + 1.0)
+            markBucketsDirtyLocked(lower)
+            return
+        }
         val entry = WordEntry(
             word = word,
             lower = lower,
@@ -185,7 +222,7 @@ class PredictionEngine {
             prefixBuckets.getOrPut(p2) { mutableListOf() }.add(entry)
         }
         lengthBuckets.getOrPut(lower.length) { mutableListOf() }.add(entry)
-        bucketsDirty = true
+        markBucketsDirtyLocked(lower)
 
         val alphaOnly = lower.filter { it in 'a'..'z' }
         if (alphaOnly.length >= 2) {
@@ -221,14 +258,17 @@ class PredictionEngine {
     fun updatePersonalDictionary(words: Collection<String>) {
         synchronized(this) {
             personalWords.clear()
+            personalWordsLower.clear()
             words.forEach { w ->
                 val clean = w.trim()
                 if (clean.isNotEmpty()) {
                     personalWords.add(clean)
+                    personalWordsLower.add(clean.lowercase())
                     addDictionaryWordInternal(clean, PERSONAL_WORD_FREQ, indexDeletes = true)
                 }
             }
-            if (bucketsDirty) sortAllBucketsLocked()
+            if (bucketsDirty) sortDirtyBucketsLocked()
+            vocabularyVersion++
         }
     }
 
@@ -239,7 +279,23 @@ class PredictionEngine {
                 val clean = w.trim().lowercase()
                 if (clean.isNotEmpty()) blacklist.add(clean)
             }
+            vocabularyVersion++
         }
+    }
+
+    /** Snapshot active non-blacklisted words (>= 2 letters) for building the neural swipe trie. */
+    fun snapshotSwipeLexicon(): List<Pair<String, Long>> = synchronized(this) {
+        val out = ArrayList<Pair<String, Long>>(entriesByLower.size)
+        for (entry in entriesByLower.values) {
+            if (entry.lower !in blacklist && entry.lower.length >= 2) {
+                out.add(entry.word to entry.frequency)
+            }
+        }
+        out
+    }
+
+    private fun isPersonalWord(lowerWord: String): Boolean = synchronized(this) {
+        lowerWord in personalWordsLower
     }
 
     fun recordCommittedWord(word: String, previousWord: String?, isPrivate: Boolean) {
@@ -253,6 +309,7 @@ class PredictionEngine {
             learnedUnigrams[lower] = (learnedUnigrams[lower] ?: 0) + 1
             if (learnedUnigrams[lower] == 2 && lower !in entriesByLower) {
                 addDictionaryWordInternal(clean, LEARNED_WORD_FREQ, indexDeletes = true)
+                vocabularyVersion++
             }
             val prev = previousWord?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
             if (prev != null) {
@@ -266,25 +323,70 @@ class PredictionEngine {
         val lower = prefix.lowercase()
         if (lower.isEmpty()) return true
         val bucketKey = if (lower.length >= 2) lower.substring(0, 2) else lower.substring(0, 1)
-        val bucket = synchronized(this) { prefixBuckets[bucketKey] } ?: return false
         return synchronized(this) {
+            // Never let a dirty or bounded lookup talk the key-hit model out of the key the
+            // user actually touched. This is deliberately fail-open for uncertain prefixes.
+            if (bucketsDirty) return@synchronized true
+            val exact = entriesByLower[lower]
+            if (exact != null) return@synchronized exact.lower !in blacklist
+            val bucket = prefixBuckets[bucketKey] ?: return@synchronized true
             val scanLimit = min(bucket.size, 600)
             for (i in 0 until scanLimit) {
                 val e = bucket[i]
                 if (e.lower.startsWith(lower) && e.lower !in blacklist) return@synchronized true
             }
-            false
+            // The remainder is unknown, not proven invalid. Preserve the raw key rather than
+            // substituting a more common neighbor for a rare or newly learned word.
+            bucket.size > scanLimit
         }
     }
 
-    fun candidatesForStartEnd(startChars: Set<Char>, endChars: Set<Char>): List<WordEntry> {
+    fun learnedWordBoostFor(lower: String): Double = synchronized(this) {
+        val count = learnedUnigrams[lower] ?: 0
+        if (count <= 0) 0.0 else (ln(1.0 + count.toDouble()) * 0.032).coerceAtMost(0.10)
+    }
+
+    fun topBigramFollowerEntries(previousWord: String?): List<WordEntry> {
+        val prev = previousWord?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return emptyList()
+        return synchronized(this) {
+            val out = ArrayList<WordEntry>(16)
+            val seen = HashSet<String>(24)
+            learnedBigrams[prev]?.entries
+                ?.sortedByDescending { it.value }
+                ?.take(6)
+                ?.forEach { (w, _) ->
+                    val entry = entriesByLower[w.lowercase()]
+                    if (entry != null && entry.lower !in blacklist && seen.add(entry.lower)) {
+                        out.add(entry)
+                    }
+                }
+            bigramTopFollowers[prev]?.forEach { target ->
+                val entry = entriesByLower[target.lower]
+                if (entry != null && entry.lower !in blacklist && seen.add(entry.lower)) {
+                    out.add(entry)
+                }
+            }
+            out
+        }
+    }
+
+    fun candidatesForStartEnd(
+        startChars: Set<Char>,
+        endChars: Set<Char>,
+        perBucketLimit: Int = Int.MAX_VALUE,
+    ): List<WordEntry> {
         synchronized(this) {
+            if (bucketsDirty) sortDirtyBucketsLocked()
             val out = ArrayList<WordEntry>(256)
             for (s in startChars) {
                 for (e in endChars) {
                     val bucket = startEndBuckets[startEndKey(s, e)] ?: continue
+                    var taken = 0
                     for (entry in bucket) {
-                        if (entry.lower !in blacklist) out.add(entry)
+                        if (entry.lower !in blacklist) {
+                            out.add(entry)
+                            if (++taken >= perBucketLimit) break
+                        }
                     }
                 }
             }
@@ -309,9 +411,33 @@ class PredictionEngine {
         val prevLower = previousWord?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
         val activeTaps = if (tapPoints.size == lower.length && keyGeometry != null) tapPoints else null
 
-        // 1. Direct contraction & unambiguous typo shortcut ("dont" -> "don't", "im" -> "I'm", "teh" -> "the")
-        val directShortcut = resolveDirectShortcut(lower, prevLower)
-        if (directShortcut != null && directShortcut.lowercase() !in blacklist) {
+        // 1. Resolve exact/personal state before applying any shortcut. A shortcut must never
+        // beat a word the user explicitly added, and a valid dictionary word must not be
+        // rewritten merely because it resembles a contraction.
+        val exactEntry = synchronized(this) {
+            if (bucketsDirty) sortDirtyBucketsLocked()
+            entriesByLower[lower]
+        }
+        val isBlacklisted = synchronized(this) { lower in blacklist }
+        val isKnownExact = exactEntry != null && !isBlacklisted
+        val isPersonal = isPersonalWord(lower)
+        val exactFreq = exactEntry?.frequency ?: 0L
+        val exactBigramCount = if (prevLower != null) bigramCountFor(prevLower, lower) else 0L
+        val exactContextBoost = contextBoostFor(lower, prevLower)
+        val preserveTypedForm = shouldPreserveTypedForm(composingWord)
+        val preserveAmbiguousWord = lower in PROTECTED_AMBIGUOUS_WORDS
+
+        // 2. Direct contraction & clear typo shortcut ("dont" -> "don't", "cant" -> "can't",
+        // "im" -> "I'm", "teh" -> "the"). Ambiguous words ("ill", "id", "lets") skip autocorrect
+        // only when preceded by noun/adjective/subject context that makes the plain word intended.
+        val shortcutNeedsContext = lower == "ill" || lower == "id" || lower == "lets"
+        val shortcutContextAllowed = !shortcutNeedsContext || isContextualShortcut(lower, prevLower)
+        val directShortcut = resolveDirectShortcut(lower, prevLower)?.takeIf { shortcut ->
+            !isPersonal && !isBlacklisted && !preserveTypedForm && !preserveAmbiguousWord &&
+                shortcut.lowercase() !in blacklist && shortcutContextAllowed &&
+                (!isKnownExact || shortcutNeedsContext)
+        }
+        if (directShortcut != null) {
             val extras = findPrefixMatches(lower, limit = maxSuggestions + 2, prev = prevLower)
                 .map { it.word }
                 .filterNot { it.equals(directShortcut, ignoreCase = true) || it.equals(composingWord, ignoreCase = true) }
@@ -325,16 +451,6 @@ class PredictionEngine {
                 autoCorrectWord = if (autoCorrectEnabled) directShortcut else null,
             )
         }
-
-        // 2. Check exact match in dictionary / personal words
-        val exactEntry = synchronized(this) {
-            if (bucketsDirty) sortAllBucketsLocked()
-            entriesByLower[lower]
-        }
-        val isKnownExact = exactEntry != null && lower !in blacklist
-        val exactFreq = exactEntry?.frequency ?: 0L
-        val exactBigramCount = if (prevLower != null) bigramCountFor(prevLower, lower) else 0L
-        val exactContextBoost = contextBoostFor(lower, prevLower)
 
         // 3. Fast prefix completions (pre-sorted bucket, bounded scan)
         val prefixMatches = findPrefixMatches(lower, limit = 6, prev = prevLower)
@@ -379,33 +495,48 @@ class PredictionEngine {
         val split = if (!isKnownExact && lower.length >= 4) findSplitCorrection(lower) else null
 
         val bestFuzzy = fuzzyMatches.firstOrNull()
-        val hasPersonalPrefix = prefixMatches.any { it.word in personalWords }
+        val hasPersonalPrefix = prefixMatches.any { isPersonalWord(it.lower) }
 
-        // Check whether a rare exact word should be overridden by a much more common adjacent typo
-        val overridesRareWord = isKnownExact && !isCommonExact &&
+        // Check whether a rare exact word should be overridden by a much more common adjacent typo.
+        // Works both with live touch coordinates and (slightly stricter) without them.
+        val overridesRareWord = isKnownExact && !isCommonExact && !isPersonal && !preserveTypedForm &&
             bestFuzzy != null &&
-            bestFuzzy.distance <= 1.05 &&
-            bestFuzzy.entry.frequency >= (exactFreq * 25L).coerceAtLeast(40_000L)
+            bestFuzzy.distance <= (if (activeTaps != null) 1.05 else 0.85) &&
+            bestFuzzy.entry.frequency >= (exactFreq * 20L).coerceAtLeast(35_000L)
 
-        // Check whether a real exact word should be overridden by overwhelming bigram context + tight spatial hit
-        val overridesRealWordByContext = isCommonExact &&
-            prevLower != null &&
+        // Check whether a real common exact word should be overridden by overwhelming bigram context.
+        // Without live touch coordinates (e.g. dead-center tap / tests), require extreme bigram evidence
+        // (>= 40M, like "going to" / "want to") so valid phrases like "will live" are never clobbered.
+        val requiredContextBigram = when {
+            activeTaps != null && lower.length >= 3 -> REAL_WORD_CONTEXT_OVERRIDE_MIN_BIGRAM
+            lower.length == 2 -> 25_000_000L
+            else -> 40_000_000L
+        }
+        val overridesRealWordByContext = isCommonExact && !isPersonal && !preserveTypedForm &&
+            lower.length >= 2 && prevLower != null &&
             exactBigramCount == 0L &&
             exactContextBoost == 0.0 &&
             bestFuzzy != null &&
-            bestFuzzy.distance <= 0.68 &&
-            bigramCountFor(prevLower, bestFuzzy.entry.lower) >= REAL_WORD_CONTEXT_OVERRIDE_MIN_BIGRAM &&
+            bestFuzzy.distance <= (if (activeTaps != null) 0.72 else 0.52) &&
+            bigramCountFor(prevLower, bestFuzzy.entry.lower) >= requiredContextBigram &&
             bestFuzzy.entry.frequency >= exactFreq / 2
 
         val unknownAutoDistLimit = when {
             bestFuzzy == null -> 0.0
-            lower.length <= 2 -> if (bestFuzzy.contextBoost >= 2.2) 1.50 else 0.72
-            lower.length <= 4 -> if (bestFuzzy.contextBoost >= 1.8) 1.50 else 1.25
-            else -> 1.75
+            lower.length <= 2 -> when {
+                bestFuzzy.contextBoost >= 1.5 -> 1.35
+                bestFuzzy.entry.frequency >= 500_000L -> 0.98
+                else -> 0.78
+            }
+            lower.length <= 4 -> if (bestFuzzy.contextBoost >= 1.5) 1.65 else 1.45
+            else -> if (bestFuzzy.entry.frequency >= 10_000L) 2.05 else 1.85
         }
 
+        val skipAutoBecauseContextWord = shortcutNeedsContext && !shortcutContextAllowed
+
         val shouldAutoCorrect = autoCorrectEnabled &&
-            !hasPersonalPrefix &&
+            !isPersonal && !isBlacklisted && !preserveTypedForm && !preserveAmbiguousWord &&
+            !hasPersonalPrefix && !skipAutoBecauseContextWord &&
             bestFuzzy != null &&
             (
                 (!isKnownExact && bestFuzzy.distance <= unknownAutoDistLimit) ||
@@ -413,10 +544,20 @@ class PredictionEngine {
                     overridesRealWordByContext
                 )
 
+        // When a strong two-word split exists ("inthe" -> "in the", "alot" -> "a lot", "inbthe" -> "in the")
+        // and the fuzzy match isn't an almost-exact 1-key typo, prefer the split!
+        val preferStrongSplit = autoCorrectEnabled && !isPersonal && !isBlacklisted &&
+            !preserveTypedForm && !preserveAmbiguousWord && !skipAutoBecauseContextWord &&
+            split != null && split.strong &&
+            (bestFuzzy == null || bestFuzzy.distance > 0.85)
+
         val autoCorrectWord = when {
-            lower == "i" && autoCorrectEnabled -> "I"
+            lower == "i" && autoCorrectEnabled && !isBlacklisted -> "I"
+            preferStrongSplit -> "${split.first} ${split.second}"
             shouldAutoCorrect -> bestFuzzy.entry.word
-            autoCorrectEnabled && split != null && split.strong -> "${split.first.word} ${split.second.word}"
+            autoCorrectEnabled && !isPersonal && !isBlacklisted && !preserveTypedForm && !preserveAmbiguousWord &&
+                !skipAutoBecauseContextWord &&
+                split != null && split.strong -> "${split.first} ${split.second}"
             else -> null
         }
 
@@ -451,7 +592,7 @@ class PredictionEngine {
             }
         }
         if (split != null && ranked.size < maxSuggestions) {
-            val splitText = "${split.first.word} ${split.second.word}"
+            val splitText = "${split.first} ${split.second}"
             if (splitText !in ranked) {
                 ranked[splitText] = SuggestionItem(splitText)
             }
@@ -481,13 +622,23 @@ class PredictionEngine {
         val curLower = currentWord.trim().lowercase()
         if (prevLower.length < 3 || curLower.length < 2) return null
         if (prevLower in blacklist || curLower in blacklist) return null
-        if (personalWords.any { it.equals(prevLower, ignoreCase = true) }) return null
+        if (prevLower in PROTECTED_AMBIGUOUS_WORDS || curLower in PROTECTED_AMBIGUOUS_WORDS) return null
+        if (isPersonalWord(prevLower) || shouldPreserveTypedForm(previousWord) || shouldPreserveTypedForm(currentWord)) return null
+
+        val ppLower = prevPrevWord?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+
+        // Fast, safe retroactive contraction repair ("its not" -> "it's not", "well be" -> "we'll be",
+        // "were going" -> "we're going", "ill be" -> "I'll be", "lets go" -> "let's go").
+        // If it's a context-sensitive homograph and the guard blocked contraction, do NOT fall through
+        // into generic SymSpell repair (which would ignore the guard on "he lets go", "they were going", etc.).
+        if (prevLower in CONTEXT_CONTRACTION_WORDS) {
+            return findRetroactiveContraction(ppLower, prevLower, curLower)
+        }
 
         val existingPairCount = bigramCountFor(prevLower, curLower)
         // If the pair is already well-attested in English ("taking care", "went to"), don't touch it
         if (existingPairCount >= 5_000_000L) return null
 
-        val ppLower = prevPrevWord?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
         // If prevPrev -> previousWord is itself a very strong intentional pair (e.g. "to form"), be conservative
         val prevPrevStrong = ppLower != null && bigramCountFor(ppLower, prevLower) >= 2_500_000L
 
@@ -530,11 +681,38 @@ class PredictionEngine {
         return 0L
     }
 
+    private fun findRetroactiveContraction(ppLower: String?, prevLower: String, curLower: String): String? = when (prevLower) {
+        "its" -> if (curLower in ITS_CONTRACTION_FOLLOWERS && ppLower !in POSSESSIVE_BLOCKERS) "it's" else null
+        "well" -> if (curLower in WELL_CONTRACTION_FOLLOWERS && ppLower !in WELL_ADVERB_PREDECESSORS) "we'll" else null
+        "were" -> if (curLower in WERE_CONTRACTION_FOLLOWERS && ppLower !in WERE_VERB_PREDECESSORS) "we're" else null
+        "shell" -> if (curLower in WELL_CONTRACTION_FOLLOWERS && ppLower != "the" && ppLower != "a") "she'll" else null
+        "hell" -> if (curLower in WELL_CONTRACTION_FOLLOWERS && ppLower != "the" && ppLower != "what" && ppLower != "in") "he'll" else null
+        "lets" -> if (curLower in LETS_FOLLOWERS && ppLower !in LETS_VERB_PREDECESSORS) "let's" else null
+        "ill" -> if (curLower in ILL_FOLLOWERS && ppLower !in ILL_ADJECTIVE_PREDECESSORS) "I'll" else null
+        "id" -> if (curLower in ID_FOLLOWERS && ppLower !in ID_NOUN_PREDECESSORS) "I'd" else null
+        else -> null
+    }
+
+    private fun isContextualShortcut(lower: String, prevLower: String?): Boolean = when (lower) {
+        "id" -> prevLower == null || prevLower !in ID_NOUN_PREDECESSORS
+        "ill" -> prevLower == null || prevLower !in ILL_ADJECTIVE_PREDECESSORS
+        "lets" -> prevLower == null || prevLower !in LETS_VERB_PREDECESSORS
+        else -> false
+    }
+
+    /** Preserve acronyms, camelCase identifiers, and other deliberate mixed-case input. */
+    private fun shouldPreserveTypedForm(original: String): Boolean {
+        val letters = original.filter { it.isLetter() }
+        if (letters.length > 1 && letters.all { it.isUpperCase() }) return true
+        return original.length > 1 && original.drop(1).any { it.isUpperCase() }
+    }
+
     private fun resolveDirectShortcut(lower: String, prevLower: String?): String? {
         CONTRACTION_MAP[lower]?.let { return it }
         COMMON_TYPO_SHORTCUTS[lower]?.let { return it }
-        if (lower == "id" && prevLower !in ID_NOUN_PREDECESSORS) return "I'd"
-        if (lower == "ill" && prevLower !in ILL_ADJECTIVE_PREDECESSORS) return "I'll"
+        if (lower == "id" && isContextualShortcut(lower, prevLower)) return "I'd"
+        if (lower == "ill" && isContextualShortcut(lower, prevLower)) return "I'll"
+        if (lower == "lets" && isContextualShortcut(lower, prevLower)) return "let's"
         return null
     }
 
@@ -605,29 +783,69 @@ class PredictionEngine {
         return 0.0
     }
 
-    private data class SplitCorrection(val first: WordEntry, val second: WordEntry, val strong: Boolean)
+    private data class SplitCorrection(val first: String, val second: String, val strong: Boolean)
 
-    /** Split a run-together typing ("inthe") into the best two dictionary words ("in the"). */
+    private fun resolveSplitWord(raw: String): Pair<String, Long>? {
+        val mapped = SPLIT_CONTRACTION_MAP[raw]
+        if (mapped != null) {
+            val e = entriesByLower[mapped.lowercase()]
+            val freq = e?.frequency ?: 5_000_000L
+            if (mapped.lowercase() in blacklist) return null
+            return mapped to freq
+        }
+        val e = entriesByLower[raw] ?: return null
+        if (e.lower in blacklist) return null
+        return e.word to e.frequency
+    }
+
+    /**
+     * Split a run-together typing ("inthe" -> "in the", "imgoing" -> "I'm going", "dontknow" -> "don't know")
+     * AND catch missed spacebar hits where a thumb tapped b/v/n/m/c instead of Space ("inbthe" -> "in the").
+     */
     private fun findSplitCorrection(lower: String): SplitCorrection? {
         var best: SplitCorrection? = null
         var bestScore = 0.0
         synchronized(this) {
+            // 1. Direct two-word split (including contraction forms like "im", "dont", "cant", "its")
             for (i in 1 until lower.length) {
                 val leftStr = lower.substring(0, i)
                 val rightStr = lower.substring(i)
-                // Only allow 1-letter left/right halves for "i" or "a" ("iam" -> "I am", "alot" -> "a lot")
                 if (leftStr.length == 1 && leftStr != "i" && leftStr != "a") continue
                 if (rightStr.length == 1 && rightStr != "i" && rightStr != "a") continue
-                val a = entriesByLower[leftStr] ?: continue
-                val b = entriesByLower[rightStr] ?: continue
-                if (a.lower in blacklist || b.lower in blacklist) continue
-                val bgBoost = contextBoostFor(b.lower, a.lower)
-                val score = a.logFreq + b.logFreq + bgBoost * 1.6
+                val (aWord, aFreq) = resolveSplitWord(leftStr) ?: continue
+                val (bWord, bFreq) = resolveSplitWord(rightStr) ?: continue
+                val bgBoost = contextBoostFor(bWord.lowercase(), aWord.lowercase())
+                val score = ln(aFreq + 1.0) + ln(bFreq + 1.0) + bgBoost * 1.6
                 if (score > bestScore) {
                     bestScore = score
-                    val strong = (a.frequency >= SPLIT_STRONG_MIN_FREQ && b.frequency >= SPLIT_STRONG_MIN_FREQ) ||
-                        bigramCountFor(a.lower, b.lower) >= 5_000_000L
-                    best = SplitCorrection(a, b, strong)
+                    val strong = (aFreq >= SPLIT_STRONG_MIN_FREQ && bFreq >= SPLIT_STRONG_MIN_FREQ) ||
+                        bigramCountFor(aWord.lowercase(), bWord.lowercase()) >= 4_000_000L ||
+                        (leftStr in SPLIT_CONTRACTION_MAP && bFreq >= 120_000L) ||
+                        (rightStr in SPLIT_CONTRACTION_MAP && aFreq >= 120_000L)
+                    best = SplitCorrection(aWord, bWord, strong)
+                }
+            }
+            if (best?.strong == true) return best
+
+            // 2. Missed spacebar typo (b, v, n, m, c sit right above Space on QWERTY!)
+            if (lower.length >= 5) {
+                for (i in 1 until lower.length - 1) {
+                    if (lower[i] !in SPACEBAR_NEIGHBORS) continue
+                    val leftStr = lower.substring(0, i)
+                    val rightStr = lower.substring(i + 1)
+                    if (leftStr.length == 1 && leftStr != "i" && leftStr != "a") continue
+                    if (rightStr.length == 1 && rightStr != "i" && rightStr != "a") continue
+                    val (aWord, aFreq) = resolveSplitWord(leftStr) ?: continue
+                    val (bWord, bFreq) = resolveSplitWord(rightStr) ?: continue
+                    val bgCount = bigramCountFor(aWord.lowercase(), bWord.lowercase())
+                    val strong = (aFreq >= 400_000L && bFreq >= 400_000L && bgCount >= 2_000_000L) ||
+                        bgCount >= 8_000_000L
+                    if (!strong) continue
+                    val score = ln(aFreq + 1.0) + ln(bFreq + 1.0) + contextBoostFor(bWord.lowercase(), aWord.lowercase()) * 1.8 - 1.2
+                    if (score > bestScore) {
+                        bestScore = score
+                        best = SplitCorrection(aWord, bWord, true)
+                    }
                 }
             }
         }
@@ -721,8 +939,9 @@ class PredictionEngine {
             }
         }
 
-        // Step C: Bounded high-frequency length-bucket fallback for 2-edit typos ("lana" -> "llama",
-        // "definitly" -> "definitely", short 2-3 char typos). Tiny cap keeps total latency < 0.5 ms!
+        // Step C: Fast 2-edit recall using existing frequency-sorted prefixBuckets (2-char + 1-char)
+        // plus bounded length-bucket scan for first-char typos. Covers 2-edit typos across the full
+        // 45k vocabulary (e.g. "autocoerct" -> "autocorrect", "frustrtng" -> "frustrating") in < 0.5 ms!
         if (!symSpellOnly) {
             val extraCap = when {
                 len <= 3 -> 280
@@ -730,9 +949,42 @@ class PredictionEngine {
                 else -> 320
             }
             synchronized(this) {
-                for (l in (len - 1).coerceAtLeast(1)..(len + 1)) {
+                val minLen = (len - 1).coerceAtLeast(1)
+                val maxLen = if (len >= 6) len + 2 else len + 1
+                // C1. Same 2-char prefix (catches deep 2-edit typos on medium/long words regardless of rank)
+                if (len >= 4) {
+                    val p2 = prefixBuckets[lowerInput.substring(0, 2)]
+                    if (p2 != null) {
+                        var added = 0
+                        for (e in p2) {
+                            if (e.lower.length in minLen..maxLen && e.lower != lowerInput && e.lower !in blacklist) {
+                                if (seen.add(e.lower)) {
+                                    pool.add(e)
+                                    if (++added >= 240) break
+                                }
+                            }
+                        }
+                    }
+                }
+                // C2. Same 1-char prefix (catches 2nd-char + later-char 2-edit typos across full vocab)
+                if (len >= 4) {
+                    val p1 = prefixBuckets[lowerInput.substring(0, 1)]
+                    if (p1 != null) {
+                        var added = 0
+                        for (e in p1) {
+                            if (e.lower.length in minLen..maxLen && e.lower != lowerInput && e.lower !in blacklist) {
+                                if (seen.add(e.lower)) {
+                                    pool.add(e)
+                                    if (++added >= 280) break
+                                }
+                            }
+                        }
+                    }
+                }
+                // C3. Top frequency length buckets (catches 1st-char adjacent/transposed 2-edit typos)
+                for (l in minLen..maxLen) {
                     val b = lengthBuckets[l] ?: continue
-                    val cap = min(b.size, extraCap)
+                    val cap = min(b.size, if (l == len + 2) 220 else extraCap)
                     for (i in 0 until cap) {
                         val e = b[i]
                         if (e.lower == lowerInput || e.lower in blacklist) continue
@@ -774,6 +1026,8 @@ class PredictionEngine {
         val m = a.length
         val n = b.length
         if (abs(m - n) > cutoff + 0.5) return cutoff + 1.0
+        // No row-minimum early abandon: a transposition may skip a row, so that minimum is not
+        // a lower bound on the final alignment. The length check above still bounds the work.
         val rows = ensureScratch(n + 1)
         var prev2 = rows[0]
         var prev1 = rows[1]
@@ -783,7 +1037,6 @@ class PredictionEngine {
 
         for (i in 1..m) {
             cur[0] = i * 0.92
-            var rowMin = Double.MAX_VALUE
             val ca = a[i - 1]
             for (j in 1..n) {
                 val cb = b[j - 1]
@@ -798,9 +1051,7 @@ class PredictionEngine {
                     best = min(best, prev2[j - 2] + 0.50)
                 }
                 cur[j] = best
-                if (best < rowMin) rowMin = best
             }
-            if (rowMin > cutoff) return cutoff + 1.0
             val tmp = prev2
             prev2 = prev1
             prev1 = cur
@@ -836,7 +1087,6 @@ class PredictionEngine {
 
         for (i in 1..m) {
             cur[0] = i * 0.92
-            var rowMin = Double.MAX_VALUE
             val ca = a[i - 1]
             val tap = tapPoints[i - 1]
             for (j in 1..n) {
@@ -870,9 +1120,7 @@ class PredictionEngine {
                     best = min(best, prev2[j - 2] + 0.48)
                 }
                 cur[j] = best
-                if (best < rowMin) rowMin = best
             }
-            if (rowMin > cutoff) return cutoff + 1.0
             val tmp = prev2
             prev2 = prev1
             prev1 = cur
@@ -895,7 +1143,6 @@ class PredictionEngine {
         private const val PERSONAL_WORD_FREQ = 35_000_000L
         private const val LEARNED_WORD_FREQ = 12_000_000L
         private const val RARE_WORD_THRESHOLD = 4_000L
-        private const val SYMSPELL_INDEX_CAP = 20_000
         private const val DELETE_BUCKET_CAP = 24
         private const val LEARNED_CONTEXT_BOOST = 3.2
         private const val DEFAULT_CONTEXT_BOOST = 1.6
@@ -903,6 +1150,45 @@ class PredictionEngine {
         private const val REAL_WORD_CONTEXT_OVERRIDE_MIN_BIGRAM = 2_500_000L
         private const val RETROACTIVE_MIN_BIGRAM = 2_500_000L
         private const val RETROACTIVE_RATIO = 40L
+
+        /** Only protect genuine shell/CLI commands or fragments users intentionally type raw. */
+        private val PROTECTED_AMBIGUOUS_WORDS = setOf(
+            "ls",
+        )
+
+        private val SPACEBAR_NEIGHBORS = setOf('b', 'v', 'n', 'm', 'c')
+
+        private val SPLIT_CONTRACTION_MAP: Map<String, String> = mapOf(
+            "im" to "I'm",
+            "ive" to "I've",
+            "ill" to "I'll",
+            "id" to "I'd",
+            "dont" to "don't",
+            "cant" to "can't",
+            "wont" to "won't",
+            "didnt" to "didn't",
+            "doesnt" to "doesn't",
+            "isnt" to "isn't",
+            "arent" to "aren't",
+            "wasnt" to "wasn't",
+            "werent" to "weren't",
+            "havent" to "haven't",
+            "hasnt" to "hasn't",
+            "hadnt" to "hadn't",
+            "wouldnt" to "wouldn't",
+            "couldnt" to "couldn't",
+            "shouldnt" to "shouldn't",
+            "thats" to "that's",
+            "its" to "it's",
+            "youre" to "you're",
+            "theyre" to "they're",
+            "whats" to "what's",
+            "heres" to "here's",
+            "theres" to "there's",
+            "hes" to "he's",
+            "shes" to "she's",
+            "lets" to "let's",
+        )
 
         private val json = Json { ignoreUnknownKeys = true }
 
@@ -978,50 +1264,80 @@ class PredictionEngine {
             return false
         }
 
-        /** Static helper retained for tests calling PredictionEngine.spatialDamerauLevenshtein directly. */
-        fun spatialDamerauLevenshtein(a: String, b: String, cutoff: Double = 3.0): Double {
-            val m = a.length
-            val n = b.length
-            if (abs(m - n) > cutoff + 0.5) return cutoff + 1.0
-            var prev2 = DoubleArray(n + 1)
-            var prev1 = DoubleArray(n + 1) { j -> j.toDouble() }
-            var cur = DoubleArray(n + 1)
-            for (i in 1..m) {
-                cur[0] = i.toDouble()
-                var rowMin = Double.MAX_VALUE
-                for (j in 1..n) {
-                    val ca = a[i - 1]
-                    val cb = b[j - 1]
-                    val subCost = qwertySubCost(ca, cb)
-                    val insCost = if (j > 1 && b[j - 1] == b[j - 2]) 0.58 else 1.0
-                    val delCost = if (i > 1 && a[i - 1] == a[i - 2]) 0.58 else 1.0
-                    var best = min(min(prev1[j] + delCost, cur[j - 1] + insCost), prev1[j - 1] + subCost)
-                    if (i > 1 && j > 1 && ca == b[j - 2] && a[i - 2] == cb) {
-                        best = min(best, prev2[j - 2] + 0.52)
-                    }
-                    cur[j] = best
-                    if (best < rowMin) rowMin = best
-                }
-                if (rowMin > cutoff) return cutoff + 1.0
-                val tmp = prev2
-                prev2 = prev1
-                prev1 = cur
-                cur = tmp
-            }
-            return prev1[n]
-        }
-
+        // Smart exclusion lists: "id" / "ill" / "lets" default to contractions (even at start
+        // of sentence where prev == null) unless preceded by noun/adjective/subject context.
         private val ID_NOUN_PREDECESSORS = setOf(
             "my", "your", "his", "her", "their", "our", "an", "the", "this", "that",
             "photo", "user", "app", "apple", "face", "touch", "student", "state",
             "valid", "fake", "caller", "order", "session", "client", "device", "tax",
+            "new", "old", "steam", "discord", "email", "login", "account", "card",
+            "badge", "number", "code", "field", "token", "key", "unique", "player",
+        )
+
+        private val CONTEXT_CONTRACTION_WORDS = setOf(
+            "its", "well", "were", "shell", "hell", "lets", "ill", "id",
         )
 
         private val ILL_ADJECTIVE_PREDECESSORS = setOf(
             "feel", "feeling", "felt", "very", "so", "too", "mentally", "terminally",
             "chronically", "seriously", "critically", "severely", "became", "become",
-            "get", "getting", "got", "is", "was", "are", "were", "been", "look",
+            "get", "getting", "got", "am", "is", "was", "are", "were", "be", "been", "look",
             "looks", "looked", "seem", "seems", "seemed", "sick", "fall", "fell", "fallen",
+            "the", "an", "this", "that",
+        )
+
+        private val LETS_VERB_PREDECESSORS = setOf(
+            "he", "she", "it", "that", "this", "who", "never", "always", "god",
+            "mom", "dad", "boss", "teacher", "coach", "system", "app", "android",
+            "game", "phone", "browser", "windows", "linux",
+        )
+
+        private val POSSESSIVE_BLOCKERS = setOf(
+            "in", "on", "of", "by", "from", "with", "for", "at", "into", "over", "under", "to",
+        )
+        private val ITS_CONTRACTION_FOLLOWERS = setOf(
+            "not", "been", "going", "just", "really", "so", "too", "a", "an", "the",
+            "fine", "good", "bad", "great", "weird", "broken", "trash", "garbage",
+            "still", "always", "never", "like", "hard", "easy", "crazy", "wild",
+            "working", "done", "over", "here", "there", "pretty", "literally", "totally",
+            "already", "also", "only", "even", "actually", "probably", "definitely", "possible",
+            "okay", "ok", "true", "false", "wrong", "right", "time", "getting", "about",
+        )
+        private val WELL_ADVERB_PREDECESSORS = setOf(
+            "as", "very", "so", "too", "pretty", "really", "quite", "how", "doing",
+            "did", "does", "done", "going", "went", "gone", "worked", "works", "sleep",
+            "slept", "eat", "ate", "feel", "felt", "know", "knew", "known", "plays",
+            "played", "looks", "looked", "fits", "fit", "runs", "ran", "not", "all",
+        )
+        private val WELL_CONTRACTION_FOLLOWERS = setOf(
+            "be", "get", "see", "do", "have", "go", "make", "take", "need", "know",
+            "try", "let", "check", "figure", "fix", "work", "talk", "send", "find",
+            "keep", "start", "stop", "just", "probably", "definitely", "still",
+        )
+        private val WERE_VERB_PREDECESSORS = setOf(
+            "we", "you", "they", "who", "that", "what", "which", "people", "things",
+            "guys", "kids", "friends", "there", "all", "both", "many", "some", "these", "those",
+        )
+        private val WERE_CONTRACTION_FOLLOWERS = setOf(
+            "going", "gonna", "not", "trying", "getting", "doing", "making", "looking",
+            "working", "talking", "waiting", "running", "coming", "leaving", "having",
+            "using", "able", "ready", "good", "fine", "done", "still", "just", "all",
+            "here", "there", "about", "pretty", "really", "so", "sorry", "sure",
+        )
+        private val LETS_FOLLOWERS = setOf(
+            "go", "get", "do", "see", "make", "try", "talk", "check", "run", "test",
+            "build", "fix", "keep", "start", "stop", "play", "grab", "meet", "head",
+            "not", "just", "be", "call", "figure", "ship", "move",
+        )
+        private val ILL_FOLLOWERS = setOf(
+            "be", "get", "do", "try", "check", "let", "send", "make", "take", "go",
+            "see", "talk", "call", "fix", "test", "push", "figure", "just", "probably",
+            "definitely", "have", "need", "keep", "start", "stop", "grab", "wait",
+        )
+        private val ID_FOLLOWERS = setOf(
+            "love", "like", "rather", "prefer", "hate", "be", "have", "say", "guess",
+            "bet", "probably", "definitely", "totally", "honestly", "still", "just", "never",
+            "actually", "do", "go", "get", "want", "need",
         )
 
         private val CONTRACTION_MAP: Map<String, String> = mapOf(
@@ -1159,6 +1475,162 @@ class PredictionEngine {
             "ls" to "is",
             "lf" to "if",
             "ln" to "in",
+            // High-frequency everyday phone typos
+            "hte" to "the",
+            "tge" to "the",
+            "nad" to "and",
+            "htat" to "that",
+            "tht" to "that",
+            "tihs" to "this",
+            "thsi" to "this",
+            "htis" to "this",
+            "oyu" to "you",
+            "hwo" to "how",
+            "woh" to "who",
+            "hwat" to "what",
+            "whcih" to "which",
+            "wich" to "which",
+            "whne" to "when",
+            "wehn" to "when",
+            "whre" to "where",
+            "wheer" to "where",
+            "wnat" to "want",
+            "haev" to "have",
+            "rfom" to "from",
+            "baout" to "about",
+            "jstu" to "just",
+            "kwno" to "know",
+            "nkow" to "know",
+            "liek" to "like",
+            "lkie" to "like",
+            "cna" to "can",
+            "acn" to "can",
+            "rihgt" to "right",
+            "riht" to "right",
+            "rlealy" to "really",
+            "alwasy" to "always",
+            "shoud" to "should",
+            "woud" to "would",
+            "coud" to "could",
+            "poeple" to "people",
+            "pople" to "people",
+            "mroe" to "more",
+            "moer" to "more",
+            "sned" to "send",
+            "sedn" to "send",
+            "yeha" to "yeah",
+            "yaeh" to "yeah",
+            "yeap" to "yep",
+            "sometihng" to "something",
+            "somethign" to "something",
+            "everythign" to "everything",
+            "everthing" to "everything",
+            "anythign" to "anything",
+            "nothign" to "nothing",
+            "becasue" to "because",
+            "compltly" to "completely",
+            "completly" to "completely",
+            "absolutly" to "absolutely",
+            "absoulte" to "absolute",
+            "unfortunatly" to "unfortunately",
+            "immediatly" to "immediately",
+            "differnt" to "different",
+            "diffrnt" to "different",
+            "probabl" to "probably",
+            "tomorw" to "tomorrow",
+            "yestarday" to "yesterday",
+            "yesterdy" to "yesterday",
+            "mornign" to "morning",
+            "mornig" to "morning",
+            "evning" to "evening",
+            "tonihgt" to "tonight",
+            "plase" to "please",
+            "plesae" to "please",
+            "pleas" to "please",
+            "sorrry" to "sorry",
+            "sory" to "sorry",
+            "thnaks" to "thanks",
+            "thansk" to "thanks",
+            "thnks" to "thanks",
+            "welcom" to "welcome",
+            "wlecome" to "welcome",
+            "bfore" to "before",
+            "befroe" to "before",
+            "afetr" to "after",
+            "alredy" to "already",
+            "alraedy" to "already",
+            "keybord" to "keyboard",
+            "keybard" to "keyboard",
+            "keyboad" to "keyboard",
+            "messgae" to "message",
+            "mesage" to "message",
+            "phoen" to "phone",
+            "pohne" to "phone",
+            "thign" to "thing",
+            "thigns" to "things",
+            "thnk" to "think",
+            "wrking" to "working",
+            "wrok" to "work",
+            "wroking" to "working",
+            "awesmoe" to "awesome",
+            "awsome" to "awesome",
+            "godo" to "good",
+            "goood" to "good",
+            "rember" to "remember",
+            "happend" to "happened",
+            "intersting" to "interesting",
+            "intresting" to "interesting",
+            "suprise" to "surprise",
+            "goverment" to "government",
+            "enviroment" to "environment",
+            "resturant" to "restaurant",
+            "restaraunt" to "restaurant",
+            "specifcly" to "specifically",
+            "apreciate" to "appreciate",
+            "accomodate" to "accommodate",
+            "buisness" to "business",
+            "calender" to "calendar",
+            "febuary" to "February",
+            "libary" to "library",
+            "neccessary" to "necessary",
+            "necesary" to "necessary",
+            "occuring" to "occurring",
+            "priviledge" to "privilege",
+            "questionaire" to "questionnaire",
+            "reccommend" to "recommend",
+            "succesful" to "successful",
+            "truely" to "truly",
+            "usualy" to "usually",
+            "begining" to "beginning",
+            "commited" to "committed",
+            "existance" to "existence",
+            "experince" to "experience",
+            "independant" to "independent",
+            "knowlege" to "knowledge",
+            "noticable" to "noticeable",
+            "prefered" to "preferred",
+            "refered" to "referred",
+            "seperately" to "separately",
+            "similiar" to "similar",
+            "tounge" to "tongue",
+            "vacume" to "vacuum",
+            "aswell" to "as well",
+            "atleast" to "at least",
+            "infront" to "in front",
+            "eachother" to "each other",
+            "goodmorning" to "good morning",
+            "goodnight" to "good night",
+            "idont" to "I don't",
+            "icant" to "I can't",
+            "imgoing" to "I'm going",
+            "imnot" to "I'm not",
+            "dontknow" to "don't know",
+            "cantwait" to "can't wait",
+            "illbe" to "I'll be",
+            "thatsnot" to "that's not",
+            "itsnot" to "it's not",
+            "letmeknow" to "let me know",
+            "onmyway" to "on my way",
         )
 
         private val DEFAULT_BIGRAMS: Map<String, List<String>> = mapOf(

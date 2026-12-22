@@ -74,11 +74,18 @@ class PredictionAndSwipeTest {
         // Contractions (unconditional + broken fragments + contextual)
         assertEquals("don't", engine.suggest("dont", null, true).autoCorrectWord)
         assertEquals("don't", engine.suggest("don", null, true).autoCorrectWord)
+        assertEquals("can't", engine.suggest("cant", null, true).autoCorrectWord)
+        assertEquals("won't", engine.suggest("wont", null, true).autoCorrectWord)
+        assertEquals("haven't", engine.suggest("haven", null, true).autoCorrectWord)
         assertEquals("I'm", engine.suggest("im", null, true).autoCorrectWord)
+        assertEquals("I'll", engine.suggest("ill", null, true).autoCorrectWord)
         assertEquals("I'll", engine.suggest("ill", "think", true).autoCorrectWord)
         assertNull(engine.suggest("ill", "feel", true).autoCorrectWord)
+        assertEquals("I'd", engine.suggest("id", null, true).autoCorrectWord)
         assertEquals("I'd", engine.suggest("id", "if", true).autoCorrectWord)
         assertNull(engine.suggest("id", "photo", true).autoCorrectWord)
+        assertEquals("let's", engine.suggest("lets", null, true).autoCorrectWord)
+        assertNull(engine.suggest("lets", "he", true).autoCorrectWord)
 
         // Classic typos
         assertEquals("the", engine.suggest("teh", null, true).autoCorrectWord)
@@ -101,10 +108,10 @@ class PredictionAndSwipeTest {
         // 3. "lana" -> "llama" (subtitle artifact removed, llama boosted)
         assertEquals("llama", engine.suggest("lana", "damn", true).autoCorrectWord)
 
-        // 4. OCR junk words no longer block corrections
+        // 4. OCR 2-letter typo magnets autocorrect cleanly ("ls" shell command stays protected).
         assertEquals("it", engine.suggest("lt", null, true).autoCorrectWord)
-        assertEquals("is", engine.suggest("ls", null, true).autoCorrectWord)
         assertEquals("if", engine.suggest("lf", null, true).autoCorrectWord)
+        assertNull(engine.suggest("ls", null, true).autoCorrectWord)
 
         // 5. Missing/extra first-letter typos (previously killed by broken firstMatch gate)
         assertEquals("you", engine.suggest("ou", "are", true).autoCorrectWord)
@@ -126,6 +133,34 @@ class PredictionAndSwipeTest {
         for (keep in listOf("fuck", "fucking", "shit", "damn", "bro", "lol", "lmao", "nah", "yeah", "gonna", "wanna", "bot", "gpu", "fps", "adb")) {
             assertNull("Expected '$keep' to NOT be autocorrected", engine.suggest(keep, null, true).autoCorrectWord)
         }
+    }
+
+    @Test
+    fun ambiguousShortcutsPreserveValidPersonalAndIdentifierWords() {
+        val engine = loadBundledDictionary()
+
+        // Real adjective/noun/verb context still protects plain English words.
+        for (prev in listOf("am", "was", "were", "be", "been", "the", "feel")) {
+            assertNull("Expected 'ill' after '$prev' to remain untouched", engine.suggest("ill", prev, true).autoCorrectWord)
+        }
+        assertNull(engine.suggest("id", "my", true).autoCorrectWord)
+        assertNull(engine.suggest("id", "photo", true).autoCorrectWord)
+        assertNull(engine.suggest("lets", "he", true).autoCorrectWord)
+        assertEquals("can't", engine.suggest("cant", null, true).autoCorrectWord)
+        assertEquals("won't", engine.suggest("wont", null, true).autoCorrectWord)
+        assertEquals("haven't", engine.suggest("haven", null, true).autoCorrectWord)
+        assertNull(engine.suggest("live", "will", true).autoCorrectWord)
+        assertNull(engine.suggest("NASA", null, true).autoCorrectWord)
+        assertNull(engine.suggest("iPhone", null, true).autoCorrectWord)
+
+        // A personal word wins even when it collides with a contraction shortcut.
+        engine.updatePersonalDictionary(listOf("Im", "KushBeaver"))
+        assertNull(engine.suggest("im", null, true).autoCorrectWord)
+        assertNull(engine.suggest("kushb", null, true).autoCorrectWord)
+
+        // Context-aware exceptions still work when the predecessor is explicit.
+        assertEquals("I'll", engine.suggest("ill", "think", true).autoCorrectWord)
+        assertEquals("I'd", engine.suggest("id", "if", true).autoCorrectWord)
     }
 
     @Test
@@ -189,6 +224,19 @@ class PredictionAndSwipeTest {
         assertEquals(0.0, engine.contextBoostFor("xylophone", "thank"), 0.0)
         engine.recordCommittedWord("Cornerstone", "love", isPrivate = false)
         assertTrue(engine.contextBoostFor("cornerstone", "love") >= 2.5)
+    }
+
+    @Test
+    fun privateCommittedWordsNeverEnterLearnedContext() {
+        val engine = loadBundledDictionary()
+        repeat(2) {
+            engine.recordCommittedWord("Qzxwprivate", "Qzxwprevious", isPrivate = true)
+        }
+        assertEquals(0.0, engine.contextBoostFor("qzxwprivate", "qzxwprevious"), 0.0)
+
+        // Control: the same word is learnable when the field is explicitly non-private.
+        engine.recordCommittedWord("Qzxwprivate", "Qzxwprevious", isPrivate = false)
+        assertTrue(engine.contextBoostFor("qzxwprivate", "qzxwprevious") > 0.0)
     }
 
     @Test
@@ -319,6 +367,18 @@ class PredictionAndSwipeTest {
         engine.updateBlacklist(listOf("hello"))
         val blocked = engine.suggest("hell", previousWord = null, autoCorrectEnabled = true)
         assertFalse(blocked.items.any { it.word.equals("hello", ignoreCase = true) })
+    }
+
+    @Test
+    fun learnedWordsDoNotDuplicateBucketsOrInvalidateRawKeyPrefixes() {
+        val engine = loadBundledDictionary()
+        engine.recordCommittedWord("Kushbeaverttv", null, isPrivate = false)
+        engine.recordCommittedWord("Kushbeaverttv", null, isPrivate = false)
+        assertTrue(engine.isValidPrefix("kushbeaverttv"))
+
+        engine.updatePersonalDictionary(listOf("hello", "hello"))
+        val result = engine.suggest("hell", null, true)
+        assertEquals(1, result.items.count { it.word.equals("hello", ignoreCase = true) })
     }
 
     @Test

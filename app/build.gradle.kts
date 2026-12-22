@@ -28,6 +28,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "2.0.0-alpha1"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("String", "AGENT_KEY_ENDPOINT", propString("AGENT_KEY_ENDPOINT"))
         buildConfigField("String", "AGENT_KEY_HOSTS", propString("AGENT_KEY_HOSTS"))
@@ -59,6 +60,10 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    androidResources {
+        noCompress += "pte"
+    }
+
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
@@ -83,7 +88,11 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
+    implementation(libs.executorch.android)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.androidx.test.ext.junit)
+    androidTestImplementation(libs.androidx.test.uiautomator)
 }

@@ -17,6 +17,8 @@ interface InputBridge {
     fun getTextBeforeCursor(maxChars: Int): String
     fun getTextAfterCursor(maxChars: Int): String
     fun getSelectedText(): String?
+    /** Fresh synchronous editor identity; null means the editor cannot support safe swipe commits. */
+    fun captureEditorSnapshot(): EditorSnapshot?
     fun commitText(text: String, newCursorPosition: Int = 1)
     fun setComposingText(text: String, newCursorPosition: Int = 1)
     fun finishComposingText()
@@ -54,8 +56,17 @@ data class InputSnapshot(
     val fieldContext: FieldContext = FieldContext.NORMAL,
     val imeAction: ImeActionKind = ImeActionKind.ENTER,
     val isPrivateField: Boolean = false,
+    /** Intrinsic field sensitivity, independent of the user's incognito toggle. */
+    val isSensitiveField: Boolean = false,
     val canUndoSwipeDelete: Boolean = false,
     val lastDeletedText: String? = null,
+)
+
+data class SwipeControllerWriteResult(
+    val snapshot: InputSnapshot,
+    val wrote: Boolean,
+    val preWriteSnapshot: EditorSnapshot?,
+    val postWriteSnapshot: EditorSnapshot?,
 )
 
 /**
@@ -80,6 +91,7 @@ class InputController(
     private var lastShiftTapMs: Long = 0L
     private var lastSpaceTapMs: Long = 0L
     private var pendingUndo: PendingUndoReplacement? = null
+    private var lastUndoneOriginalWord: String? = null
     private var undoBuffer: ArrayDeque<String> = ArrayDeque()
     private var redoBuffer: ArrayDeque<String> = ArrayDeque()
     private var lastCommittedSentenceText: String? = null
@@ -92,9 +104,11 @@ class InputController(
         settings: KeyboardSettings,
     ): InputSnapshot {
         pendingUndo = null
-        val isPrivate = settings.incognitoMode ||
-            noPersonalizedLearning ||
-            fieldContext == FieldContext.PASSWORD
+        lastUndoneOriginalWord = null
+        lastShiftTapMs = 0L
+        lastSpaceTapMs = 0L
+        val isSensitive = noPersonalizedLearning || fieldContext == FieldContext.PASSWORD
+        val isPrivate = settings.incognitoMode || isSensitive
 
         val initialPage = when (fieldContext) {
             FieldContext.NUMBER -> KeyboardPage.NUMPAD
@@ -116,7 +130,18 @@ class InputController(
             fieldContext = fieldContext,
             imeAction = imeAction,
             isPrivateField = isPrivate,
+            isSensitiveField = isSensitive,
         )
+        return snapshot
+    }
+
+    /** Merge the service's latest privacy state before any controller work or callback. */
+    fun syncPrivacy(isPrivateField: Boolean, isSensitiveField: Boolean): InputSnapshot {
+        val next = snapshot.copy(
+            isPrivateField = isPrivateField,
+            isSensitiveField = isSensitiveField,
+        )
+        if (next != snapshot) snapshot = next
         return snapshot
     }
 
@@ -185,8 +210,12 @@ class InputController(
                     onWordCommitted = onWordCommitted,
                     onAutoCorrectApplied = onAutoCorrectApplied,
                 )
-                pendingUndo = null
                 bridge.sendEnterOrAction(snapshot.imeAction)
+                if (snapshot.imeAction == ImeActionKind.ENTER) {
+                    pendingUndo?.let { undo ->
+                        pendingUndo = undo.copy(committedText = undo.committedText + "\n")
+                    }
+                }
                 val nextShift = computeAutoShift(bridge, snapshot.fieldContext, settings.autoCapitalize, snapshot.shiftState)
                 snapshot = snapshot.copy(shiftState = nextShift, composingWord = "")
             }
@@ -249,10 +278,43 @@ class InputController(
         settings: KeyboardSettings,
         addTrailingSpace: Boolean = true,
         onWordCommitted: (String) -> Unit = {},
+        onSwipeReplaced: (String) -> Unit = {},
     ): InputSnapshot {
         val original = snapshot.composingWord
-        val cased = applyCasingFromOriginal(word, original, snapshot.shiftState)
         val suffix = if (addTrailingSpace) " " else ""
+        val swipeUndo = pendingUndo?.takeIf {
+            original.isEmpty() && it.kind == UndoKind.SWIPE_COMMIT
+        }
+
+        // The suggestion strip still shows alternatives after a swipe committed its top choice.
+        // Replace that exact committed chunk instead of treating the alternative as next-word text.
+        if (swipeUndo != null) {
+            val before = bridge.getTextBeforeCursor(swipeUndo.committedText.length + 2)
+            if (before.endsWith(swipeUndo.committedText)) {
+                val previousWord = swipeUndo.committedText.trim()
+                val cased = applyCasingFromOriginal(word, previousWord, snapshot.shiftState)
+                val leadingSpace = swipeUndo.committedText.takeWhile { it == ' ' }
+                val replacement = leadingSpace + cased + suffix
+                bridge.deleteSurroundingText(swipeUndo.committedText.length, 0)
+                bridge.commitText(replacement, 1)
+                pendingUndo = PendingUndoReplacement(
+                    committedText = replacement,
+                    originalText = swipeUndo.committedText,
+                    restoreComposing = false,
+                    kind = UndoKind.SWIPE_COMMIT,
+                )
+                if (!snapshot.isPrivateField) onSwipeReplaced(cased)
+                val nextShift = if (snapshot.shiftState == ShiftState.CAPS_LOCK) {
+                    ShiftState.CAPS_LOCK
+                } else {
+                    computeAutoShift(bridge, snapshot.fieldContext, settings.autoCapitalize, ShiftState.OFF)
+                }
+                snapshot = snapshot.copy(composingWord = "", shiftState = nextShift)
+                return snapshot
+            }
+        }
+
+        val cased = applyCasingFromOriginal(word, original, snapshot.shiftState)
         if (original.isNotEmpty()) {
             bridge.commitText(cased + suffix, 1)
             pendingUndo = PendingUndoReplacement(
@@ -290,8 +352,14 @@ class InputController(
         bridge: InputBridge,
         settings: KeyboardSettings,
         onWordCommitted: (String) -> Unit = {},
-    ): InputSnapshot {
-        if (word.isBlank()) return snapshot
+        beforeCommit: (EditorSnapshot?) -> Boolean = { true },
+    ): SwipeControllerWriteResult {
+        if (word.isBlank()) return SwipeControllerWriteResult(snapshot, false, null, null)
+        // Reject stale work before finishing a composition, then revalidate after every read and
+        // immediately before the actual insert. The post-write delta must match this exact commit.
+        if (!beforeCommit(bridge.captureEditorSnapshot())) {
+            return SwipeControllerWriteResult(snapshot, false, null, null)
+        }
         finishComposition(bridge)
         val cased = when (snapshot.shiftState) {
             ShiftState.CAPS_LOCK -> word.uppercase()
@@ -301,7 +369,23 @@ class InputController(
         val before = bridge.getTextBeforeCursor(2)
         val needsLeadingSpace = before.isNotEmpty() && !before.last().isWhitespace() && before.last() !in "(\"'/"
         val commit = (if (needsLeadingSpace) " " else "") + cased
+        val preWrite = bridge.captureEditorSnapshot()
+        if (!beforeCommit(preWrite)) {
+            return SwipeControllerWriteResult(snapshot, false, preWrite, null)
+        }
         bridge.commitText(commit, 1)
+        val postWrite = bridge.captureEditorSnapshot()
+        val verifiedSync = EditorWriteDelta.expectedInsertion(preWrite, postWrite, commit)
+        // Async custom editors (Flutter, React Native, WebViews, Hermes Mobile) often echo
+        // commitText on the next UI frame, so reading 0.05ms later still returns preWrite unchanged.
+        // Accept an unchanged context-fallback snapshot as a valid async write while passing null
+        // postWriteSnapshot so queued gestures re-read fresh state.
+        val acceptedAsync = !verifiedSync &&
+            preWrite != null && !preWrite.isComplete && preWrite.isContextVerified &&
+            (postWrite == null || postWrite == preWrite)
+        if (!verifiedSync && !acceptedAsync) {
+            return SwipeControllerWriteResult(snapshot, false, preWrite, postWrite)
+        }
         pendingUndo = PendingUndoReplacement(
             committedText = commit,
             originalText = "",
@@ -317,7 +401,12 @@ class InputController(
             ShiftState.OFF
         }
         snapshot = snapshot.copy(composingWord = "", shiftState = nextShift)
-        return snapshot
+        return SwipeControllerWriteResult(
+            snapshot = snapshot,
+            wrote = true,
+            preWriteSnapshot = preWrite,
+            postWriteSnapshot = if (verifiedSync) postWrite else null,
+        )
     }
 
     fun onSpacebarCursorMove(deltaChars: Int, bridge: InputBridge) {
@@ -436,8 +525,17 @@ class InputController(
     }
 
     private fun appendComposingChar(out: String, bridge: InputBridge, settings: KeyboardSettings) {
+        val afterSwipeCommit = pendingUndo?.kind == UndoKind.SWIPE_COMMIT && snapshot.composingWord.isEmpty()
         pendingUndo = null
         dismissDeleteUndo()
+        // Auto-space when tapping a letter right after a swipe commit ("hello" + tap "w" -> "hello w"),
+        // while keeping punctuation tight ("hello" + "." -> "hello.").
+        if (afterSwipeCommit && out.length == 1 && out[0].isLetter() && snapshot.fieldContext == FieldContext.NORMAL) {
+            val before = bridge.getTextBeforeCursor(2)
+            if (before.isNotEmpty() && !before.last().isWhitespace() && before.last() !in "(\"'/") {
+                bridge.commitText(" ", 1)
+            }
+        }
         val useComposing = settings.showSuggestions &&
             snapshot.fieldContext == FieldContext.NORMAL &&
             !snapshot.isPrivateField
@@ -479,12 +577,14 @@ class InputController(
                     pendingUndo = PendingUndoReplacement(commit, original, restoreComposing = true, kind = UndoKind.EXPANSION)
                     snapshot = snapshot.copy(composingWord = "")
                 }
-                settings.autoCorrect && !autoCorrectCandidate.isNullOrBlank() &&
-                    !autoCorrectCandidate.equals(original, ignoreCase = false) -> {
+                settings.autoCorrect && !snapshot.isPrivateField && !autoCorrectCandidate.isNullOrBlank() &&
+                    !autoCorrectCandidate.equals(original, ignoreCase = false) &&
+                    original.lowercase() != lastUndoneOriginalWord -> {
                     val cased = applyCasingFromOriginal(autoCorrectCandidate, original, ShiftState.OFF)
                     val commit = "$cased "
                     bridge.commitText(commit, 1)
                     pendingUndo = PendingUndoReplacement(commit, original, restoreComposing = true, kind = UndoKind.AUTO_CORRECT)
+                    lastUndoneOriginalWord = null
                     if (!snapshot.isPrivateField) onWordCommitted(cased, true)
                     onAutoCorrectApplied(cased)
                     snapshot = snapshot.copy(composingWord = "")
@@ -492,6 +592,7 @@ class InputController(
                 else -> {
                     bridge.commitText("$original ", 1)
                     pendingUndo = null
+                    lastUndoneOriginalWord = null
                     val retroApplied = if (settings.autoCorrect && !snapshot.isPrivateField) {
                         tryRetroactiveRepair(
                             committedWord = original,
@@ -533,7 +634,8 @@ class InputController(
             }
         }
 
-        // 3. Plain space (also check non-composing text expansion if composing was off)
+        // 3. Plain space (also check non-composing text expansion & autocorrect fallback for
+        // editors like Facebook/Discord/WebViews that strip active composing spans mid-word!)
         if (!snapshot.isPrivateField) {
             val tailWord = extractTrailingWord(bridge.getTextBeforeCursor(40))
             val expanded = if (tailWord.isNotEmpty()) expansionLookup(tailWord) else null
@@ -542,6 +644,25 @@ class InputController(
                 val commit = "$expanded "
                 bridge.commitText(commit, 1)
                 pendingUndo = PendingUndoReplacement(commit, tailWord, restoreComposing = false, kind = UndoKind.EXPANSION)
+                lastUndoneOriginalWord = null
+                lastSpaceTapMs = now
+                val nextShift = computeAutoShift(bridge, snapshot.fieldContext, settings.autoCapitalize, snapshot.shiftState)
+                snapshot = snapshot.copy(shiftState = nextShift)
+                return
+            }
+            if (tailWord.isNotEmpty() && settings.autoCorrect &&
+                !autoCorrectCandidate.isNullOrBlank() &&
+                !autoCorrectCandidate.equals(tailWord, ignoreCase = false) &&
+                tailWord.lowercase() != lastUndoneOriginalWord
+            ) {
+                val cased = applyCasingFromOriginal(autoCorrectCandidate, tailWord, ShiftState.OFF)
+                bridge.deleteSurroundingText(tailWord.length, 0)
+                val commit = "$cased "
+                bridge.commitText(commit, 1)
+                pendingUndo = PendingUndoReplacement(commit, tailWord, restoreComposing = false, kind = UndoKind.AUTO_CORRECT)
+                lastUndoneOriginalWord = null
+                onWordCommitted(cased, true)
+                onAutoCorrectApplied(cased)
                 lastSpaceTapMs = now
                 val nextShift = computeAutoShift(bridge, snapshot.fieldContext, settings.autoCapitalize, snapshot.shiftState)
                 snapshot = snapshot.copy(shiftState = nextShift)
@@ -550,6 +671,7 @@ class InputController(
         }
 
         pendingUndo = null
+        lastUndoneOriginalWord = null
         bridge.commitText(" ", 1)
         lastSpaceTapMs = now
         if (settings.aiFixEnabled) {
@@ -589,15 +711,17 @@ class InputController(
             onWordCommitted = onWordCommitted,
             onAutoCorrectApplied = onAutoCorrectApplied,
         )
-        pendingUndo = null
 
         // Smart punctuation spacing: if a trailing space came from a suggestion/swipe right before
         // closing punctuation (., ! ? : ;), pull the punctuation tight against the word.
         if (text.length == 1 && text[0] in SMART_TIGHT_PUNCTUATION && snapshot.fieldContext == FieldContext.NORMAL) {
             val before = bridge.getTextBeforeCursor(3)
-            if (before.length >= 2 && before.last() == ' ' && before[before.length - 2].isLetterOrDigit() && lastSpaceTapMs == 0L) {
+            if (before.length >= 2 && before.last() == ' ' && before[before.length - 2].isLetterOrDigit()) {
                 bridge.deleteSurroundingText(1, 0)
                 bridge.commitText("$text ", 1)
+                pendingUndo?.let { undo ->
+                    pendingUndo = undo.copy(committedText = undo.committedText + text + " ")
+                }
                 if (text[0] in SENTENCE_TERMINATORS && settings.aiFixEnabled) {
                     onSentenceBoundary(bridge.getTextBeforeCursor(320))
                 }
@@ -608,6 +732,9 @@ class InputController(
         }
 
         bridge.commitText(text, 1)
+        pendingUndo?.let { undo ->
+            pendingUndo = undo.copy(committedText = undo.committedText + text)
+        }
         if (composingBefore.isNotEmpty() && committed == composingBefore && settings.autoCorrect && !snapshot.isPrivateField) {
             tryRetroactiveRepair(
                 committedWord = committed,
@@ -645,6 +772,9 @@ class InputController(
                     } else {
                         bridge.commitText(undo.originalText, 1)
                     }
+                }
+                if (undo.kind == UndoKind.AUTO_CORRECT && undo.originalText.isNotEmpty()) {
+                    lastUndoneOriginalWord = undo.originalText.lowercase()
                 }
                 onUndoReverted(undo)
                 val nextShift = computeAutoShift(bridge, snapshot.fieldContext, settings.autoCapitalize, snapshot.shiftState)
@@ -688,15 +818,29 @@ class InputController(
         onAutoCorrectApplied: (String) -> Unit = {},
     ): String {
         val original = snapshot.composingWord
-        if (original.isEmpty()) return ""
+        if (original.isEmpty()) {
+            pendingUndo = null
+            return ""
+        }
         val expanded = if (!snapshot.isPrivateField) expansionLookup(original) else null
         val finalWord = when {
             expanded != null -> expanded
-            settings.autoCorrect && !autoCorrectCandidate.isNullOrBlank() ->
+            settings.autoCorrect && !snapshot.isPrivateField && !autoCorrectCandidate.isNullOrBlank() &&
+                !autoCorrectCandidate.equals(original, ignoreCase = false) ->
                 applyCasingFromOriginal(autoCorrectCandidate, original, ShiftState.OFF)
             else -> original
         }
-        val wasAutoCorrected = finalWord != original && expanded == null
+        val wasAutoCorrected = finalWord != original && expanded == null && !snapshot.isPrivateField
+        pendingUndo = if (wasAutoCorrected) {
+            PendingUndoReplacement(
+                committedText = finalWord,
+                originalText = original,
+                restoreComposing = true,
+                kind = UndoKind.AUTO_CORRECT,
+            )
+        } else {
+            null
+        }
         bridge.commitText(finalWord, 1)
         if (!snapshot.isPrivateField) onWordCommitted(finalWord, wasAutoCorrected)
         if (wasAutoCorrected) onAutoCorrectApplied(finalWord)

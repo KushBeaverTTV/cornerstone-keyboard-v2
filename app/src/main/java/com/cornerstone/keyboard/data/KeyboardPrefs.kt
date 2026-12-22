@@ -112,6 +112,8 @@ data class KeyboardSettings(
     val incognitoMode: Boolean = false,
     val dictationBackend: DictationBackendType = DictationBackendType.WISPR_FLOW,
     val wisprCustomIntentAction: String = "",
+    /** Optional, explicitly enabled legacy overlay gesture; not a verified Wispr API. */
+    val wisprLegacyBubbleTap: Boolean = false,
     val pcDictationEndpoint: String = BuildConfig.PC_DICTATION_ENDPOINT,
     val pcDictationHosts: List<String> = parseCsv(BuildConfig.PC_DICTATION_HOSTS),
     val pcDictationToken: String = BuildConfig.PC_DICTATION_TOKEN,
@@ -171,6 +173,7 @@ data class SettingsBackupPayload(
     val spacebarCursorControl: Boolean = true,
     val backspaceSwipeDelete: Boolean = true,
     val dictationBackend: String = DictationBackendType.WISPR_FLOW.key,
+    val wisprLegacyBubbleTap: Boolean = false,
     val selectedAgentId: String = "kaori",
     val agentWholeField: Boolean = false,
     val aiFixEnabled: Boolean = true,
@@ -215,6 +218,7 @@ object SettingsBackupCodec {
             spacebarCursorControl = settings.spacebarCursorControl,
             backspaceSwipeDelete = settings.backspaceSwipeDelete,
             dictationBackend = settings.dictationBackend.key,
+            wisprLegacyBubbleTap = settings.wisprLegacyBubbleTap,
             selectedAgentId = settings.selectedAgentId,
             agentWholeField = settings.agentWholeField,
             aiFixEnabled = settings.aiFixEnabled,
@@ -265,6 +269,7 @@ object PrefKeys {
     val INCOGNITO_MODE = booleanPreferencesKey("incognito_mode")
     val DICTATION_BACKEND = stringPreferencesKey("dictation_backend")
     val WISPR_CUSTOM_ACTION = stringPreferencesKey("wispr_custom_action")
+    val WISPR_LEGACY_BUBBLE_TAP = booleanPreferencesKey("wispr_legacy_bubble_tap")
     val PC_DICTATION_ENDPOINT = stringPreferencesKey("pc_dictation_endpoint")
     val PC_DICTATION_TOKEN = stringPreferencesKey("pc_dictation_token")
     val AGENT_HUB_ENDPOINT = stringPreferencesKey("agent_hub_endpoint")
@@ -344,6 +349,7 @@ class KeyboardPrefsStore(private val context: Context) {
             incognitoMode = p[PrefKeys.INCOGNITO_MODE] ?: false,
             dictationBackend = DictationBackendType.fromKey(p[PrefKeys.DICTATION_BACKEND]),
             wisprCustomIntentAction = p[PrefKeys.WISPR_CUSTOM_ACTION].orEmpty(),
+            wisprLegacyBubbleTap = p[PrefKeys.WISPR_LEGACY_BUBBLE_TAP] ?: false,
             pcDictationEndpoint = pcEndpoint,
             pcDictationHosts = pcHosts,
             pcDictationToken = p[PrefKeys.PC_DICTATION_TOKEN]?.ifBlank { BuildConfig.PC_DICTATION_TOKEN }
@@ -408,6 +414,7 @@ class KeyboardPrefsStore(private val context: Context) {
             p[PrefKeys.SPACEBAR_CURSOR] = payload.spacebarCursorControl
             p[PrefKeys.BACKSPACE_SWIPE_DELETE] = payload.backspaceSwipeDelete
             p[PrefKeys.DICTATION_BACKEND] = payload.dictationBackend
+            p[PrefKeys.WISPR_LEGACY_BUBBLE_TAP] = payload.wisprLegacyBubbleTap
             p[PrefKeys.SELECTED_AGENT_ID] = payload.selectedAgentId
             p[PrefKeys.AGENT_WHOLE_FIELD] = payload.agentWholeField
             p[PrefKeys.AI_FIX_ENABLED] = payload.aiFixEnabled

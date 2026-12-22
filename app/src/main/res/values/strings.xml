@@ -3,5 +3,5 @@
     <string name="app_name">Cornerstone Keyboard</string>
     <string name="subtype_en_us">English (US)</string>
     <string name="wispr_bridge_label">Cornerstone Wispr Link</string>
-    <string name="wispr_bridge_description">Allows Cornerstone Keyboard\'s right-side dictation key to activate Wispr Flow immediately when pressed. Scoped strictly to Wispr Flow\'s overlay; never reads passwords or other apps.</string>
+    <string name="wispr_bridge_description">Optional legacy mode: allows Cornerstone Keyboard\'s Flow key to dispatch a tap to a live compact Wispr Flow overlay. This is not a verified Wispr API. Android Accessibility may expose window metadata; only enable it if you accept that trade-off. Cornerstone blocks dictation in private fields.</string>
 </resources>

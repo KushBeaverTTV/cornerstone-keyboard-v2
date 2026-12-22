@@ -4,6 +4,7 @@ import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
 import com.cornerstone.keyboard.layout.FieldContext
 import com.cornerstone.keyboard.layout.ImeActionKind
@@ -14,10 +15,13 @@ import com.cornerstone.keyboard.layout.ImeActionKind
 class AndroidInputBridge(
     private val serviceProvider: () -> InputMethodService,
     private val connectionProvider: () -> InputConnection?,
+    private val writeBlocked: () -> Boolean = { false },
 ) : InputBridge {
 
     private val ic: InputConnection?
         get() = connectionProvider()
+
+    private fun canWrite(): Boolean = !writeBlocked()
 
     override fun getTextBeforeCursor(maxChars: Int): String =
         ic?.getTextBeforeCursor(maxChars, 0)?.toString().orEmpty()
@@ -28,25 +32,87 @@ class AndroidInputBridge(
     override fun getSelectedText(): String? =
         ic?.getSelectedText(0)?.toString()
 
+    override fun captureEditorSnapshot(): EditorSnapshot? =
+        captureEditorSnapshot(EditorSnapshot.CONTEXT_CHARS)
+
+    fun captureEditorSnapshot(contextChars: Int): EditorSnapshot? {
+        val conn = ic ?: return null
+        val context = contextChars.coerceAtLeast(0)
+        return try {
+            val extracted = try {
+                conn.getExtractedText(ExtractedTextRequest(), 0)
+            } catch (_: Throwable) {
+                null
+            }
+            val beforeSeq = conn.getTextBeforeCursor(context, 0)
+            val afterSeq = conn.getTextAfterCursor(context, 0)
+            if (extracted != null) {
+                val validSel = extracted.selectionStart >= 0 && extracted.selectionEnd >= 0
+                val selStart = if (validSel) extracted.startOffset + extracted.selectionStart else 0
+                val selEnd = if (validSel) extracted.startOffset + extracted.selectionEnd else 0
+                val isComplete = validSel && extracted.text != null && extracted.startOffset == 0 &&
+                    extracted.partialStartOffset < 0 && extracted.partialEndOffset < 0
+                if (isComplete) {
+                    return EditorSnapshot.create(
+                        selectionStart = selStart,
+                        selectionEnd = selEnd,
+                        textBefore = beforeSeq?.toString().orEmpty(),
+                        textAfter = afterSeq?.toString().orEmpty(),
+                        extractedText = extracted.text?.toString(),
+                        extractedStartOffset = extracted.startOffset,
+                        extractedPartialStartOffset = extracted.partialStartOffset,
+                        extractedPartialEndOffset = extracted.partialEndOffset,
+                        contextChars = context,
+                    )
+                }
+                // Partial extracted text or negative selection indices (e.g. Flutter, React Native,
+                // Discord, Messages, long notes): stay safely usable via surrounding-cursor context.
+                val hasSelection = (validSel && selStart != selEnd) || !conn.getSelectedText(0).isNullOrEmpty()
+                return EditorSnapshot.createContextFallback(
+                    textBefore = beforeSeq?.toString().orEmpty(),
+                    textAfter = afterSeq?.toString().orEmpty(),
+                    hasSelection = hasSelection,
+                    selectionStart = selStart.coerceAtLeast(0),
+                    selectionEnd = if (hasSelection) selEnd.coerceAtLeast(selStart.coerceAtLeast(0) + 1) else selStart.coerceAtLeast(0),
+                    contextChars = context,
+                )
+            }
+            // Editors that return null from getExtractedText() (Chrome, WebViews, Compose, custom apps)
+            // still allow safe context-verified writes using surrounding text / selection state.
+            val hasSelection = !conn.getSelectedText(0).isNullOrEmpty()
+            EditorSnapshot.createContextFallback(
+                textBefore = beforeSeq?.toString().orEmpty(),
+                textAfter = afterSeq?.toString().orEmpty(),
+                hasSelection = hasSelection,
+                contextChars = context,
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     override fun commitText(text: String, newCursorPosition: Int) {
+        if (!canWrite()) return
         ic?.commitText(text, newCursorPosition)
     }
 
     override fun setComposingText(text: String, newCursorPosition: Int) {
+        if (!canWrite()) return
         ic?.setComposingText(text, newCursorPosition)
     }
 
     override fun finishComposingText() {
+        if (!canWrite()) return
         ic?.finishComposingText()
     }
 
     override fun deleteSurroundingText(beforeLength: Int, afterLength: Int) {
-        if (beforeLength <= 0 && afterLength <= 0) return
+        if (!canWrite() || (beforeLength <= 0 && afterLength <= 0)) return
         ic?.deleteSurroundingText(beforeLength, afterLength)
     }
 
     override fun deleteSurroundingTextInCodePoints(beforeCodePoints: Int, afterCodePoints: Int) {
-        if (beforeCodePoints <= 0 && afterCodePoints <= 0) return
+        if (!canWrite() || (beforeCodePoints <= 0 && afterCodePoints <= 0)) return
         val conn = ic ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             val ok = conn.deleteSurroundingTextInCodePoints(beforeCodePoints, afterCodePoints)
@@ -59,12 +125,14 @@ class AndroidInputBridge(
     }
 
     override fun sendBackspaceKeyEvent() {
+        if (!canWrite()) return
         val conn = ic ?: return
         conn.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL))
         conn.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL))
     }
 
     override fun sendEnterOrAction(imeAction: ImeActionKind) {
+        if (!canWrite()) return
         val conn = ic ?: return
         val editorAction = when (imeAction) {
             ImeActionKind.GO -> EditorInfo.IME_ACTION_GO
@@ -85,6 +153,7 @@ class AndroidInputBridge(
     }
 
     override fun moveCursorBy(deltaChars: Int) {
+        if (!canWrite()) return
         val conn = ic ?: return
         if (deltaChars == 0) return
         val keyCode = if (deltaChars > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
@@ -96,10 +165,12 @@ class AndroidInputBridge(
     }
 
     override fun selectAll() {
+        if (!canWrite()) return
         ic?.performContextMenuAction(android.R.id.selectAll)
     }
 
     override fun performCut() {
+        if (!canWrite()) return
         ic?.performContextMenuAction(android.R.id.cut)
     }
 
@@ -108,6 +179,7 @@ class AndroidInputBridge(
     }
 
     override fun performPaste() {
+        if (!canWrite()) return
         ic?.performContextMenuAction(android.R.id.paste)
     }
 

@@ -69,6 +69,7 @@ import com.cornerstone.keyboard.layout.KeyboardLayouts
 import com.cornerstone.keyboard.layout.KeyboardPage
 import com.cornerstone.keyboard.layout.ShiftState
 import com.cornerstone.keyboard.predict.KeyGeometry
+import com.cornerstone.keyboard.predict.NeuralSwipeCore
 import com.cornerstone.keyboard.predict.PredictionEngine
 import com.cornerstone.keyboard.predict.SuggestionItem
 import com.cornerstone.keyboard.predict.SwipeDecoder
@@ -76,6 +77,7 @@ import com.cornerstone.keyboard.predict.TapPoint
 import com.cornerstone.keyboard.predict.TouchModel
 import com.cornerstone.keyboard.predict.TypingStats
 import com.cornerstone.keyboard.llm.LmAutocorrect
+import com.cornerstone.keyboard.llm.LmCorrectionOverlay
 import com.cornerstone.keyboard.settings.SettingsActivity
 import com.cornerstone.keyboard.theme.SystemThemeWatcher
 import com.cornerstone.keyboard.theme.ThemeEngine
@@ -96,6 +98,7 @@ import com.cornerstone.keyboard.ui.ResizeAndModePanel
 import com.cornerstone.keyboard.ui.TextEditPanel
 import com.cornerstone.keyboard.ui.TextExpansionsPanel
 import com.cornerstone.keyboard.ui.ThemeQuickPickerPanel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -105,11 +108,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private const val ASYNC_EDITOR_CONTEXT_CHARS = 512
+
 /**
  * Cornerstone Keyboard v2 — Clean-room Android InputMethodService.
  *
  * Full-featured daily-driver phone keyboard with live automatic phone theming,
- * instant Wispr Flow right-side dictation, auto-connected Agent Hub (Kaori, Jarvis,
+ * Wispr Flow right-side dictation, auto-connected Agent Hub (Kaori, Jarvis,
  * Claude, Codex, Quick Polish), IME-native panel typing, API 30+ inline Autofill,
  * multi-language layouts, smart key-hit boosting, glide typing, and all 5 layout modes.
  */
@@ -133,7 +138,10 @@ class CornerstoneImeService :
     private lateinit var haptics: HapticsController
     private lateinit var inputBridge: AndroidInputBridge
     private lateinit var inputController: InputController
+    private var controllerMutationDepth: Int = 0
+    private var selectionValidationPending: Boolean = false
     private lateinit var predictionEngine: PredictionEngine
+    private lateinit var neuralSwipeEngine: NeuralSwipeEngine
     private lateinit var clipboardStore: ClipboardStore
     private lateinit var threadStore: AgentThreadStore
     private lateinit var dictationCoordinator: DictationCoordinator
@@ -145,6 +153,11 @@ class CornerstoneImeService :
     private var inputSnapshot by mutableStateOf(InputSnapshot())
     private var activePanel by mutableStateOf(ActivePanel.KEYBOARD)
     private var suggestions by mutableStateOf<List<SuggestionItem>>(emptyList())
+    private var suggestionsEditorSnapshot: EditorSnapshot? = null
+    private var suggestionsExternalGeneration: Long = -1L
+    private var suggestionsFieldGeneration: Long = -1L
+    private var suggestionsPrivate: Boolean = true
+    private var lastExternalGeneration: Long = 0L
     private var currentAutoCorrect by mutableStateOf<String?>(null)
     private var dictationState by mutableStateOf<DictationUiState>(DictationUiState.Idle)
     private var pendingAiFix by mutableStateOf<AiFixEngine.SentenceCapture?>(null)
@@ -184,14 +197,251 @@ class CornerstoneImeService :
     private var suggestJob: Job? = null
     private var suggestGen: Long = 0L
     private var latestSuggestedWord: String? = null
+    private var inputGeneration: Long = 0L
+    private var swipeJob: Job? = null
+    private var swipeOutcome: CompletableDeferred<SwipeTransactionResult>? = null
+    private var swipeGeneration: Long = 0L
+    private var swipePreviewWord by mutableStateOf<String?>(null)
+    private var swipePreviewJob: Job? = null
+    private var swipePreviewGen: Long = 0L
 
     // Optional on-device LM autocorrect judge (off by default — saves ~550 MB RAM)
     private var lmCorrectedWord by mutableStateOf<String?>(null)
     private var lmCorrectedFor: String? = null
+    private var lmResultKey: String? = null
+    private var lmGeneration: Long = 0L
     private var lmJob: Job? = null
+
+    private data class SwipeContext(
+        val previousWord: String?,
+        val contextWords: List<String>,
+        val settings: KeyboardSettings,
+        val request: InternalInputRequest?,
+        val state: SwipeCommitState,
+        val captureVerified: Boolean,
+    )
+
+    private fun isExternalWriteBlocked(): Boolean =
+        ::dictationCoordinator.isInitialized && dictationCoordinator.isExternalActive()
+
+    private inline fun <T> mutateController(block: () -> T): T {
+        controllerMutationDepth++
+        return try {
+            block()
+        } finally {
+            controllerMutationDepth--
+            if (controllerMutationDepth == 0 && selectionValidationPending) {
+                selectionValidationPending = false
+                // Own callbacks must not reverse fresh controller state, but they must still
+                // trigger post-mutation ownership validation instead of being discarded.
+                validateSuggestionsFreshness()
+            }
+        }
+    }
+
+    /** The service snapshot is authoritative; never let an older controller snapshot reverse it. */
+    private fun syncControllerPrivacy() {
+        val sensitive = inputSnapshot.isSensitiveField
+        val private = sensitive || settings.incognitoMode
+        inputController.syncPrivacy(private, sensitive)
+        if (inputSnapshot.isPrivateField != private) {
+            inputSnapshot = inputSnapshot.copy(isPrivateField = private)
+        }
+    }
+
+    /** Main-thread only: capture every identity needed to reject a stale asynchronous swipe. */
+    private fun currentSwipeState(
+        request: InternalInputRequest?,
+        editorSnapshot: EditorSnapshot? = if (request == null) inputBridge.captureEditorSnapshot() else null,
+    ): SwipeCommitState = SwipeCommitState(
+        fieldGeneration = inputGeneration,
+        swipeGeneration = swipeGeneration,
+        externalGeneration = dictationCoordinator.externalGeneration,
+        editorSnapshot = editorSnapshot,
+        requestToken = request,
+        hasInternalRequest = request != null,
+        composingWord = inputSnapshot.composingWord,
+        internalText = internalInputText,
+        isPrivate = inputSnapshot.isPrivateField,
+        incognito = settings.incognitoMode,
+        externalDictationActive = dictationCoordinator.isExternalActive(),
+    )
+
+    /** Capture the complete target identity for a delayed non-swipe editor write. */
+    private fun currentEditorWriteOwner(): EditorWriteOwner {
+        val editor = currentInputEditorInfo
+        return EditorWriteOwner(
+            fieldGeneration = inputGeneration,
+            externalGeneration = dictationCoordinator.externalGeneration,
+            connectionToken = currentInputConnection,
+            editorPackage = editor?.packageName,
+            editorFieldId = editor?.fieldId ?: -1,
+            requestToken = internalInputRequest,
+            isSensitiveField = inputSnapshot.isSensitiveField,
+            isPrivate = inputSnapshot.isPrivateField,
+            incognito = settings.incognitoMode,
+            externalDictationActive = dictationCoordinator.isExternalActive(),
+            editorSnapshot = if (internalInputRequest == null) {
+                inputBridge.captureEditorSnapshot(ASYNC_EDITOR_CONTEXT_CHARS)
+            } else {
+                null
+            },
+        )
+    }
+
+    private fun canWriteAsync(expected: EditorWriteOwner): Boolean =
+        EditorWriteOwnership.canWrite(expected, currentEditorWriteOwner())
+
+    /** Main-thread capture for an ordered swipe. Fallback and decoded-word rules stay distinct. */
+    private fun captureSwipeContext(
+        arrival: SwipeCommitState,
+        previousResult: SwipeTransactionResult?,
+        queuedBehindPrevious: Boolean,
+        allowFallback: Boolean,
+    ): SwipeContext? {
+        syncControllerPrivacy()
+        val request = internalInputRequest
+        val current = currentSwipeState(request)
+        val expected = SwipeCommitPolicy.expectedCaptureState(arrival, previousResult, queuedBehindPrevious)
+        val strictCapture = expected != null && SwipeCommitPolicy.canCapture(arrival, expected, current)
+        val fallbackCapture = allowFallback && SwipeCommitPolicy.canCaptureFallback(arrival, current)
+        if (!strictCapture && !fallbackCapture) return null
+        val contextWords = if (current.isPrivate || current.incognito) {
+            emptyList()
+        } else {
+            val rawBefore = if (request != null) internalInputText else inputBridge.getTextBeforeCursor(160)
+            val parsed = NeuralSwipeCore.extractContextWords(rawBefore)
+            if (parsed.isNotEmpty()) parsed else listOfNotNull(lastPreviousWord)
+        }
+        return SwipeContext(
+            previousWord = lastPreviousWord,
+            contextWords = contextWords,
+            settings = settings,
+            request = request,
+            state = current,
+            captureVerified = strictCapture,
+        )
+    }
+
+    private fun rejectedSwipe(context: SwipeContext) = SwipeTransactionResult(
+        wrote = false,
+        arrival = context.state,
+        state = null,
+    )
+
+    /** Execute a failed swipe's normal key without ever treating an unrelated edit as our write. */
+    private fun commitSwipeFallback(
+        context: SwipeContext,
+        fallbackKey: KeySpec?,
+    ): SwipeTransactionResult {
+        val current = currentSwipeState(internalInputRequest)
+        if (fallbackKey == null || !SwipeCommitPolicy.canCommitFallback(context.state, current)) {
+            return rejectedSwipe(context)
+        }
+        val expectedText = fallbackKey.resolvedOutput(inputSnapshot.shiftState, inputSnapshot.page)
+        val verifiableInsertion = fallbackKey.role == KeyRole.LETTER && expectedText.length == 1
+        handleKeyboardKeyPress(fallbackKey, null, fromSwipeFallback = true)
+        val postSnapshot = if (current.hasInternalRequest) null else inputBridge.captureEditorSnapshot()
+        val post = currentSwipeState(internalInputRequest, postSnapshot)
+        if (!SwipeCommitPolicy.canCommitFallback(context.state, post)) {
+            return rejectedSwipe(context)
+        }
+        val wrote = if (current.hasInternalRequest) {
+            post.internalText != current.internalText || post.composingWord != current.composingWord
+        } else {
+            verifiableInsertion && EditorWriteDelta.expectedInsertion(
+                current.editorSnapshot,
+                postSnapshot,
+                expectedText,
+            )
+        }
+        return SwipeTransactionResult(
+            wrote = wrote,
+            arrival = context.state,
+            state = if (wrote) post else null,
+        )
+    }
+
+    /** Commit only a verified decode; training and the next gesture use the verified post-write state. */
+    private fun commitDecodedSwipe(
+        context: SwipeContext,
+        candidates: List<String>,
+        best: String,
+    ): SwipeTransactionResult {
+        val current = currentSwipeState(internalInputRequest)
+        if (!context.captureVerified || !SwipeCommitPolicy.canCommit(context.state, current)) {
+            return rejectedSwipe(context)
+        }
+        haptics.onKeyPress(context.settings, strong = false)
+        val request = context.request
+        if (request != null) {
+            val latest = currentSwipeState(internalInputRequest)
+            if (!SwipeCommitPolicy.canCommit(context.state, latest)) return rejectedSwipe(context)
+            val separator = if (internalInputText.isNotEmpty() && !internalInputText.endsWith(' ')) " " else ""
+            val expectedText = internalInputText + separator + best
+            internalInputText = expectedText
+            request.liveUpdate?.invoke(expectedText)
+            val post = currentSwipeState(internalInputRequest)
+            val stable = SwipeCommitPolicy.canCommitFallback(context.state, post)
+            val wrote = stable && post.internalText == expectedText
+            if (wrote && !post.isPrivate && !post.incognito) {
+                typingStats.recordSwipeCommit()
+                scheduleStatsSave()
+            }
+            return SwipeTransactionResult(
+                wrote = wrote,
+                arrival = context.state,
+                state = if (wrote) post else null,
+            )
+        }
+
+        invalidateSuggestionWork()
+        composingTapPoints.clear()
+        pendingCleanTouchSamples.clear()
+        val write = mutateController {
+            inputController.onSwipeWordCommitted(
+                word = best,
+                bridge = inputBridge,
+                settings = context.settings,
+                onWordCommitted = { committed ->
+                    onWordCommitted(
+                        committed,
+                        wasAutoCorrected = false,
+                        userLocked = false,
+                    )
+                },
+                beforeCommit = { latestSnapshot ->
+                    val latest = currentSwipeState(internalInputRequest, latestSnapshot)
+                    SwipeCommitPolicy.canCommit(context.state, latest)
+                },
+            )
+        }
+        if (!write.wrote) return rejectedSwipe(context)
+        inputSnapshot = write.snapshot
+        val post = currentSwipeState(internalInputRequest, write.postWriteSnapshot)
+        val stable = SwipeCommitPolicy.canCommitFallback(context.state, post)
+        if (stable) {
+            suggestions = candidates.map { SuggestionItem(it) }
+            suggestionsEditorSnapshot = write.postWriteSnapshot
+            suggestionsExternalGeneration = post.externalGeneration
+            suggestionsFieldGeneration = post.fieldGeneration
+            suggestionsPrivate = post.isPrivate || post.incognito
+            currentAutoCorrect = null
+            if (!post.isPrivate && !post.incognito) {
+                typingStats.recordSwipeCommit()
+                scheduleStatsSave()
+            }
+        }
+        return SwipeTransactionResult(
+            wrote = true,
+            arrival = context.state,
+            state = if (stable) post else null,
+        )
+    }
 
     override fun onCreate() {
         super.onCreate()
+        SwipeDiagLog.init(this)
         savedStateController.performRestore(null)
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
 
@@ -200,9 +450,11 @@ class CornerstoneImeService :
         inputBridge = AndroidInputBridge(
             serviceProvider = { this },
             connectionProvider = { currentInputConnection },
+            writeBlocked = { isExternalWriteBlocked() },
         )
         inputController = InputController()
         predictionEngine = PredictionEngine()
+        neuralSwipeEngine = NeuralSwipeEngine(this)
         threadStore = AgentThreadStore(this)
         clipboardStore = ClipboardStore(this) { inputSnapshot.isPrivateField }
         clipboardStore.start()
@@ -210,7 +462,15 @@ class CornerstoneImeService :
         dictationCoordinator = DictationCoordinator(
             context = this,
             scope = serviceScope,
-            onStateChange = { dictationState = it },
+            onStateChange = { state ->
+                val externalGeneration = dictationCoordinator.externalGeneration
+                if (externalGeneration != lastExternalGeneration) {
+                    lastExternalGeneration = externalGeneration
+                    invalidateSuggestionWork()
+                }
+                dictationState = state
+                if (state is DictationUiState.StatusBanner) pendingVoiceAgentId = null
+            },
             onVoiceIntent = { handleVoiceIntent(it) },
             replacementsProvider = { pcReplacementRules },
         )
@@ -227,6 +487,12 @@ class CornerstoneImeService :
             syncPcDictationProfileBackground()
             touchModel.restore(prefsStore.read(PrefKeys.TOUCH_MODEL_JSON) ?: "")
             typingStats.restore(prefsStore.read(PrefKeys.TYPING_STATS_JSON) ?: "")
+            neuralSwipeEngine.warmTrie(predictionEngine)
+            val neuralReady = neuralSwipeEngine.initBlocking()
+            SwipeDiagLog.record(
+                "neural_init ready=$neuralReady dec=${neuralSwipeEngine.hasDecoder} lm=${neuralSwipeEngine.hasContextLm}" +
+                    (neuralSwipeEngine.loadError?.let { " err=$it" } ?: ""),
+            )
             withContext(Dispatchers.Main) {
                 refreshSuggestions()
             }
@@ -235,19 +501,44 @@ class CornerstoneImeService :
         // Collect settings live from DataStore
         serviceScope.launch {
             prefsStore.settingsFlow.collect { updated ->
-                val themeChanged = updated.themeMode != settings.themeMode
-                val lmDisabled = settings.onDeviceLmEnabled && !updated.onDeviceLmEnabled
+                val previous = settings
+                val themeChanged = updated.themeMode != previous.themeMode
+                val privacyChanged = updated.incognitoMode != previous.incognitoMode
+                val correctionChanged = updated.autoCorrect != previous.autoCorrect ||
+                    updated.showSuggestions != previous.showSuggestions
+                val dictionaryChanged = updated.personalDictionaryJson != previous.personalDictionaryJson ||
+                    updated.wordBlacklistJson != previous.wordBlacklistJson
+                val lmChanged = updated.onDeviceLmEnabled != previous.onDeviceLmEnabled
                 settings = updated
+                if (privacyChanged) {
+                    syncControllerPrivacy()
+                }
+                // Invalidate before the first suspension so an older suggestion cannot cross a
+                // privacy/correction/dictionary generation while DataStore work is in flight.
+                if (privacyChanged || correctionChanged || dictionaryChanged) {
+                    invalidateInputWork()
+                }
                 expansionsCache = TextExpansionCodec.parse(updated.textExpansionsJson)
-                predictionEngine.updatePersonalDictionary(
-                    PredictionEngine.parseWordListJson(updated.personalDictionaryJson)
-                )
-                predictionEngine.updateBlacklist(
-                    PredictionEngine.parseWordListJson(updated.wordBlacklistJson)
-                )
-                if (lmDisabled) {
+                if (dictionaryChanged) {
+                    withContext(Dispatchers.Default) {
+                        predictionEngine.updatePersonalDictionary(
+                            PredictionEngine.parseWordListJson(updated.personalDictionaryJson)
+                        )
+                        predictionEngine.updateBlacklist(
+                            PredictionEngine.parseWordListJson(updated.wordBlacklistJson)
+                        )
+                    }
+                }
+                if (lmChanged) {
+                    lmGeneration++
                     lmJob?.cancel()
-                    serviceScope.launch(Dispatchers.IO) { LmAutocorrect.unload() }
+                    clearLmResult()
+                    if (!updated.onDeviceLmEnabled) {
+                        serviceScope.launch(Dispatchers.IO) { LmAutocorrect.unload() }
+                    }
+                }
+                if (privacyChanged || correctionChanged || dictionaryChanged) {
+                    refreshSuggestions()
                 }
                 if (themeChanged || !::themeWatcher.isInitialized) {
                     refreshTheme()
@@ -362,41 +653,75 @@ class CornerstoneImeService :
                                 aiFixBusy = aiFixBusy,
                                 dictationState = dictationState,
                                 isPrivateField = snap.isPrivateField,
+                                swipePreviewWord = swipePreviewWord,
                                 onTogglePanel = { target ->
                                     haptics.onKeyPress(activeSettings, strong = false)
                                     activePanel = target
                                 },
                                 onLongPressAgent = { cycleActiveAgent() },
                                 onSuggestionClick = { item ->
+                                    syncControllerPrivacy()
+                                    if (dictationCoordinator.isExternalActive()) return@ActionBarStrip
+                                    if (!suggestionsOwnerMatches(
+                                            suggestionsEditorSnapshot,
+                                            suggestionsExternalGeneration,
+                                            suggestionsFieldGeneration,
+                                            suggestionsPrivate,
+                                        )
+                                    ) {
+                                        invalidateSuggestionWork()
+                                        refreshSuggestions()
+                                        return@ActionBarStrip
+                                    }
                                     haptics.onKeyPress(activeSettings, strong = false)
+                                    if (!suggestionsOwnerMatches(
+                                            suggestionsEditorSnapshot,
+                                            suggestionsExternalGeneration,
+                                            suggestionsFieldGeneration,
+                                            suggestionsPrivate,
+                                        )
+                                    ) return@ActionBarStrip
                                     typingStats.recordSuggestionPick()
                                     scheduleStatsSave()
+                                    invalidateInputWork()
                                     composingTapPoints.clear()
                                     pendingCleanTouchSamples.clear()
-                                    inputSnapshot = inputController.onSuggestionPicked(
-                                        word = item.word,
-                                        bridge = inputBridge,
-                                        settings = activeSettings,
-                                        onWordCommitted = { committed ->
-                                            onWordCommitted(committed, wasAutoCorrected = true, userLocked = true)
-                                        },
-                                    )
+                                    inputSnapshot = mutateController {
+                                        inputController.onSuggestionPicked(
+                                            word = item.word,
+                                            bridge = inputBridge,
+                                            settings = activeSettings,
+                                            onWordCommitted = { committed ->
+                                                onWordCommitted(committed, wasAutoCorrected = true, userLocked = true)
+                                            },
+                                            onSwipeReplaced = { committed ->
+                                                onSwipeAlternativeCommitted(committed)
+                                            },
+                                        )
+                                    }
                                     refreshSuggestions()
                                 },
                                 onQuickPasteClick = { clip ->
+                                    if (dictationCoordinator.isExternalActive()) return@ActionBarStrip
                                     haptics.onKeyPress(activeSettings, strong = false)
                                     inputBridge.commitText(clip.text, 1)
                                 },
                                 onUndoDeleteClick = {
+                                    syncControllerPrivacy()
+                                    if (isExternalWriteBlocked()) return@ActionBarStrip
                                     haptics.onKeyPress(activeSettings, strong = true)
-                                    inputController.restoreLastDeleted(inputBridge)
+                                    mutateController { inputController.restoreLastDeleted(inputBridge) }
                                     inputSnapshot = inputController.snapshot
                                 },
                                 onAiFixClick = { capture -> runAiFix(capture) },
                                 onDictationPress = {
+                                    syncControllerPrivacy()
                                     haptics.onKeyPress(activeSettings, strong = true)
                                     pendingVoiceAgentId = null
-                                    dictationCoordinator.onDictationButtonPressed(activeSettings, snap.isPrivateField)
+                                    dictationCoordinator.onDictationButtonPressed(
+                                        activeSettings,
+                                        inputSnapshot.isPrivateField,
+                                    )
                                 },
                                 onDictationLongPress = {
                                     haptics.onKeyPress(activeSettings, strong = true)
@@ -424,6 +749,10 @@ class CornerstoneImeService :
                                 touchModel = touchModel,
                                 onKeyPress = { key, meta -> handleKeyboardKeyPress(key, meta) },
                                 onPopupPick = { text ->
+                                    syncControllerPrivacy()
+                                    if (internalInputRequest == null && isExternalWriteBlocked()) {
+                                        return@KeyboardSurface
+                                    }
                                     if (internalInputRequest != null) {
                                         internalInputText += text
                                         internalInputRequest?.liveUpdate?.invoke(internalInputText)
@@ -431,16 +760,19 @@ class CornerstoneImeService :
                                         pendingAiFix = null
                                         composingTapPoints.clear()
                                         pendingCleanTouchSamples.clear()
-                                        inputSnapshot = inputController.onPopupTextSelected(
-                                            text = text,
-                                            bridge = inputBridge,
-                                            settings = activeSettings,
-                                            onSentenceBoundary = { before -> maybeOfferAiFix(before) },
-                                        )
+                                        inputSnapshot = mutateController {
+                                            inputController.onPopupTextSelected(
+                                                text = text,
+                                                bridge = inputBridge,
+                                                settings = activeSettings,
+                                                onSentenceBoundary = { before -> maybeOfferAiFix(before) },
+                                            )
+                                        }
                                         refreshSuggestions()
                                     }
                                 },
                                 onShiftLongPress = {
+                                    syncControllerPrivacy()
                                     inputSnapshot = inputController.onShiftLongPress()
                                 },
                                 onSpacebarLongPress = {
@@ -453,13 +785,19 @@ class CornerstoneImeService :
                                 },
                                 onSpacebarCursorDelta = { delta ->
                                     if (internalInputRequest == null) {
+                                        if (isExternalWriteBlocked()) return@KeyboardSurface
+                                        syncControllerPrivacy()
                                         composingTapPoints.clear()
                                         pendingCleanTouchSamples.clear()
-                                        inputController.onSpacebarCursorMove(delta, inputBridge)
+                                        mutateController { inputController.onSpacebarCursorMove(delta, inputBridge) }
                                         inputSnapshot = inputController.snapshot
                                     }
                                 },
                                 onBackspaceRepeat = {
+                                    syncControllerPrivacy()
+                                    if (internalInputRequest == null && isExternalWriteBlocked()) {
+                                        return@KeyboardSurface
+                                    }
                                     if (internalInputRequest != null) {
                                         if (internalInputText.isNotEmpty()) {
                                             internalInputText = internalInputText.dropLast(1)
@@ -467,72 +805,136 @@ class CornerstoneImeService :
                                         }
                                     } else {
                                         trimLastTapMeta()
-                                        inputSnapshot = inputController.onKeyPressed(
-                                            key = KeySpec("backspace", "⌫", "", role = KeyRole.BACKSPACE),
-                                            bridge = inputBridge,
-                                            settings = activeSettings,
-                                        )
+                                        inputSnapshot = mutateController {
+                                            inputController.onKeyPressed(
+                                                key = KeySpec("backspace", "⌫", "", role = KeyRole.BACKSPACE),
+                                                bridge = inputBridge,
+                                                settings = activeSettings,
+                                            )
+                                        }
                                         refreshSuggestions()
                                     }
                                 },
                                 onBackspaceSwipeWord = {
+                                    syncControllerPrivacy()
+                                    if (internalInputRequest == null && isExternalWriteBlocked()) {
+                                        return@KeyboardSurface
+                                    }
                                     if (internalInputRequest != null) {
                                         internalInputText = internalInputText.trimEnd().substringBeforeLast(' ', "")
                                         internalInputRequest?.liveUpdate?.invoke(internalInputText)
                                     } else {
                                         composingTapPoints.clear()
                                         pendingCleanTouchSamples.clear()
-                                        inputController.deleteWordBackward(inputBridge, activeSettings)
+                                        mutateController { inputController.deleteWordBackward(inputBridge, activeSettings) }
                                         inputSnapshot = inputController.snapshot
                                         refreshSuggestions()
                                     }
                                 },
                                 onSwipeFinished = { points, centers, fallbackKey ->
-                                    val prevWord = lastPreviousWord
-                                    val swipeSettings = activeSettings
-                                    val useInternalInput = internalInputRequest != null
-                                    serviceScope.launch(Dispatchers.Default) {
-                                        val candidates = SwipeDecoder.decode(
-                                            rawPoints = points,
-                                            keyCenters = centers,
-                                            dictionary = predictionEngine,
-                                            previousWord = prevWord,
+                                    swipePreviewGen++
+                                    swipePreviewJob?.cancel()
+                                    swipePreviewWord = null
+                                    syncControllerPrivacy()
+                                    val pkg = currentInputEditorInfo?.packageName.orEmpty()
+                                    val iType = currentInputEditorInfo?.inputType ?: 0
+                                    if (!SwipeCommitPolicy.canSchedule(dictationCoordinator.isExternalActive())) {
+                                        SwipeDiagLog.record("drop=external_dictation pkg=$pkg it=0x${iType.toString(16)}")
+                                        return@KeyboardSurface
+                                    }
+                                    val arrival = currentSwipeState(internalInputRequest)
+                                    val previousJob = swipeJob
+                                    val previousOutcome = swipeOutcome
+                                    val queuedBehindPrevious = previousJob?.isActive == true
+                                    val outcome = CompletableDeferred<SwipeTransactionResult>()
+                                    swipeOutcome = outcome
+                                    swipeJob = serviceScope.launch(Dispatchers.Default) {
+                                        var result = SwipeTransactionResult(
+                                            wrote = false,
+                                            arrival = arrival,
+                                            state = null,
                                         )
-                                        val best = candidates.firstOrNull()
-                                        if (best == null) {
-                                            // Never swallow a gesture that failed to decode as a word
-                                            if (fallbackKey != null) {
-                                                withContext(Dispatchers.Main) {
-                                                    handleKeyboardKeyPress(fallbackKey, null)
+                                        try {
+                                            // Chain every gesture in lift-off order, including fallback after a
+                                            // transient null snapshot. Only rebase gestures genuinely queued behind
+                                            // an in-flight predecessor.
+                                            previousJob?.join()
+                                            val previousResult = previousOutcome?.await()
+                                            val context = withContext(Dispatchers.Main) {
+                                                captureSwipeContext(
+                                                    arrival = arrival,
+                                                    previousResult = previousResult,
+                                                    queuedBehindPrevious = queuedBehindPrevious,
+                                                    allowFallback = fallbackKey != null,
+                                                )
+                                            } ?: run {
+                                                SwipeDiagLog.record(
+                                                    "drop=capture_null pkg=$pkg it=0x${iType.toString(16)} pts=${points.size} queued=$queuedBehindPrevious prevWrote=${previousResult?.wrote} complete=${arrival.editorSnapshot?.isComplete} ctx=${arrival.editorSnapshot?.isContextVerified}",
+                                                )
+                                                return@launch
+                                            }
+
+                                            val t0 = System.nanoTime()
+                                            val neuralCandidates = neuralSwipeEngine.decode(
+                                                rawPoints = points,
+                                                keyCenters = centers,
+                                                dictionary = predictionEngine,
+                                                contextWords = context.contextWords,
+                                            )
+                                            val usedNeural = !neuralCandidates.isNullOrEmpty()
+                                            val candidates = neuralCandidates?.takeIf { it.isNotEmpty() } ?: SwipeDecoder.decode(
+                                                rawPoints = points,
+                                                keyCenters = centers,
+                                                dictionary = predictionEngine,
+                                                previousWord = context.previousWord,
+                                            )
+                                            val ms = (System.nanoTime() - t0) / 1_000_000L
+                                            val eng = if (usedNeural) "neural" else "shark2"
+                                            result = withContext(Dispatchers.Main) {
+                                                val best = candidates.firstOrNull()
+                                                if (best == null) {
+                                                    SwipeDiagLog.record("decode_empty eng=$eng pkg=$pkg it=0x${iType.toString(16)} pts=${points.size} ms=$ms -> fallback")
+                                                    commitSwipeFallback(context, fallbackKey)
+                                                } else {
+                                                    val res = commitDecodedSwipe(context, candidates, best)
+                                                    SwipeDiagLog.record(
+                                                        "commit eng=$eng pkg=$pkg it=0x${iType.toString(16)} wrote=${res.wrote} verified=${context.captureVerified} pts=${points.size} cands=${candidates.size} ms=$ms",
+                                                    )
+                                                    res
                                                 }
                                             }
-                                            return@launch
+                                        } finally {
+                                            outcome.complete(result)
                                         }
-                                        typingStats.recordSwipeCommit()
-                                        withContext(Dispatchers.Main) {
-                                            scheduleStatsSave()
-                                            haptics.onKeyPress(swipeSettings, strong = false)
-                                            if (useInternalInput) {
-                                                val sep = if (internalInputText.isNotEmpty() && !internalInputText.endsWith(' ')) " " else ""
-                                                internalInputText += sep + best
-                                                internalInputRequest?.liveUpdate?.invoke(internalInputText)
-                                            } else {
-                                                composingTapPoints.clear()
-                                                pendingCleanTouchSamples.clear()
-                                                inputSnapshot = inputController.onSwipeWordCommitted(
-                                                    word = best,
-                                                    bridge = inputBridge,
-                                                    settings = swipeSettings,
-                                                    onWordCommitted = { committed ->
-                                                        onWordCommitted(committed, wasAutoCorrected = false, userLocked = false)
-                                                    },
-                                                )
-                                                suggestions = candidates.map { SuggestionItem(it) }
-                                                currentAutoCorrect = null
+                                    }
+                                },
+                                onSwipePreview = { points, centers ->
+                                    if (swipePreviewJob?.isActive == true) return@KeyboardSurface
+                                    val pGen = ++swipePreviewGen
+                                    val prev = if (inputSnapshot.isPrivateField || settings.incognitoMode) null else lastPreviousWord
+                                    swipePreviewJob = serviceScope.launch(Dispatchers.Default) {
+                                        val word = if (neuralSwipeEngine.isReady) {
+                                            neuralSwipeEngine.preview(
+                                                rawPoints = points,
+                                                keyCenters = centers,
+                                                dictionary = predictionEngine,
+                                            )
+                                        } else {
+                                            SwipeDecoder.preview(
+                                                rawPoints = points,
+                                                keyCenters = centers,
+                                                dictionary = predictionEngine,
+                                                previousWord = prev,
+                                            )
+                                        }
+                                        withContext(Dispatchers.Main.immediate) {
+                                            if (pGen == swipePreviewGen) {
+                                                swipePreviewWord = word
                                             }
                                         }
                                     }
                                 },
+                                swipePreviewWord = swipePreviewWord,
                                 onKeyGeometryChanged = { geom -> keyGeometry = geom },
                                 smartKeyHitBoostCheck = if (snap.composingWord.isNotEmpty() && activeInternal == null) {
                                     { candidateChar ->
@@ -566,10 +968,16 @@ class CornerstoneImeService :
                                     incognitoOn = activeSettings.incognitoMode,
                                     onSelectPanel = { activePanel = it },
                                     onToggleIncognito = {
+                                        val updatedIncognito = !settings.incognitoMode
+                                        // Atomic before the async DataStore write: no entry point can
+                                        // observe the new snapshot with the old incognito setting.
+                                        settings = settings.copy(incognitoMode = updatedIncognito)
                                         serviceScope.launch {
-                                            prefsStore.set(PrefKeys.INCOGNITO_MODE, !activeSettings.incognitoMode)
+                                            prefsStore.set(PrefKeys.INCOGNITO_MODE, updatedIncognito)
                                         }
-                                        inputSnapshot = inputSnapshot.copy(isPrivateField = !activeSettings.incognitoMode)
+                                        syncControllerPrivacy()
+                                        invalidateInputWork()
+                                        refreshSuggestions()
                                     },
                                     onOpenSettings = { openSettingsActivity() },
                                 )
@@ -591,10 +999,12 @@ class CornerstoneImeService :
                                     threadStore = threadStore,
                                     captureDraft = { wholeField -> captureDraftFromField(wholeField) },
                                     onInsertAnswer = { ans ->
+                                        if (isExternalWriteBlocked()) return@AgentHubPanel
                                         inputBridge.commitText(ans, 1)
                                         activePanel = ActivePanel.KEYBOARD
                                     },
                                     onReplaceDraft = { delCodePoints, ans ->
+                                        if (isExternalWriteBlocked()) return@AgentHubPanel
                                         if (delCodePoints > 0) {
                                             inputBridge.deleteSurroundingTextInCodePoints(delCodePoints, 0)
                                         }
@@ -618,6 +1028,7 @@ class CornerstoneImeService :
                                     },
                                     onRequestInternalInput = { req -> startInternalInput(req, ActivePanel.AGENT_HUB) },
                                     onAskAgentByVoice = { agentId ->
+                                        syncControllerPrivacy()
                                         pendingVoiceAgentId = agentId
                                         val voiceSettings = activeSettings.copy(
                                             dictationBackend = if (activeSettings.pcDictationToken.isNotBlank()) {
@@ -626,7 +1037,10 @@ class CornerstoneImeService :
                                                 DictationBackendType.ANDROID_SPEECH
                                             }
                                         )
-                                        dictationCoordinator.onDictationButtonPressed(voiceSettings, snap.isPrivateField)
+                                        dictationCoordinator.onDictationButtonPressed(
+                                            voiceSettings,
+                                            inputSnapshot.isPrivateField,
+                                        )
                                     },
                                     onOpenSettings = { openSettingsActivity() },
                                 )
@@ -659,6 +1073,7 @@ class CornerstoneImeService :
                                             serviceScope.launch { prefsStore.set(PrefKeys.EMOJI_SKIN_TONE, tone) }
                                         },
                                         onPickText = { txt ->
+                                            if (isExternalWriteBlocked()) return@EmojiPickerPanel
                                             haptics.onKeyPress(activeSettings, strong = false)
                                             inputBridge.commitText(txt, 1)
                                             if (!snap.isPrivateField && txt.length <= 6) {
@@ -669,6 +1084,7 @@ class CornerstoneImeService :
                                             }
                                         },
                                         onBackspace = {
+                                            if (isExternalWriteBlocked()) return@EmojiPickerPanel
                                             haptics.onKeyPress(activeSettings, strong = false)
                                             inputBridge.deleteSurroundingTextInCodePoints(1, 0)
                                         },
@@ -679,6 +1095,7 @@ class CornerstoneImeService :
                                     palette = activePalette,
                                     store = clipboardStore,
                                     onPaste = { text ->
+                                        if (isExternalWriteBlocked()) return@ClipboardPanel
                                         haptics.onKeyPress(activeSettings, strong = false)
                                         inputBridge.commitText(text, 1)
                                         activePanel = ActivePanel.KEYBOARD
@@ -688,15 +1105,30 @@ class CornerstoneImeService :
                                 ActivePanel.TEXT_EDIT -> TextEditPanel(
                                     palette = activePalette,
                                     onMoveCursor = { delta ->
+                                        if (isExternalWriteBlocked()) return@TextEditPanel
                                         haptics.onGestureTick(activeSettings)
                                         inputBridge.moveCursorBy(delta)
                                     },
-                                    onSelectAll = { inputBridge.selectAll() },
-                                    onCut = { inputBridge.performCut() },
+                                    onSelectAll = {
+                                        if (!isExternalWriteBlocked()) inputBridge.selectAll()
+                                    },
+                                    onCut = {
+                                        if (!isExternalWriteBlocked()) inputBridge.performCut()
+                                    },
                                     onCopy = { inputBridge.performCopy() },
-                                    onPaste = { inputBridge.performPaste() },
-                                    onUndo = { inputController.performUndo(inputBridge) },
-                                    onRedo = { inputController.performRedo(inputBridge) },
+                                    onPaste = {
+                                        if (!isExternalWriteBlocked()) inputBridge.performPaste()
+                                    },
+                                    onUndo = {
+                                        if (!isExternalWriteBlocked()) {
+                                            mutateController { inputController.performUndo(inputBridge) }
+                                        }
+                                    },
+                                    onRedo = {
+                                        if (!isExternalWriteBlocked()) {
+                                            mutateController { inputController.performRedo(inputBridge) }
+                                        }
+                                    },
                                 )
 
                                 ActivePanel.DEVICE -> DeviceControlPanel(palette = activePalette)
@@ -799,7 +1231,14 @@ class CornerstoneImeService :
         if (pendingCleanTouchSamples.isNotEmpty()) pendingCleanTouchSamples.removeAt(pendingCleanTouchSamples.lastIndex)
     }
 
-    private fun handleKeyboardKeyPress(key: KeySpec, tapMeta: KeyTapMeta? = null) {
+    private fun handleKeyboardKeyPress(
+        key: KeySpec,
+        tapMeta: KeyTapMeta? = null,
+        fromSwipeFallback: Boolean = false,
+    ) {
+        syncControllerPrivacy()
+        // Real key input invalidates older swipes; a failed swipe's own fallback stays in the queue.
+        if (!fromSwipeFallback) swipeGeneration++
         val activeInternal = internalInputRequest
         if (activeInternal != null) {
             when (key.role) {
@@ -831,6 +1270,9 @@ class CornerstoneImeService :
             return
         }
 
+        // Wispr is the sole writer until the user explicitly dismisses its ownership banner.
+        if (dictationCoordinator.isExternalActive()) return
+
         when (key.role) {
             KeyRole.EMOJI -> activePanel = ActivePanel.EMOJI
             KeyRole.LANGUAGE_SWITCH -> cycleActiveLanguage()
@@ -861,21 +1303,34 @@ class CornerstoneImeService :
                 // fast typists NEVER miss an autocorrect on commit!
                 val isCommitKey = key.role == KeyRole.SPACE || key.role == KeyRole.ENTER ||
                     key.role == KeyRole.PUNCTUATION || key.role == KeyRole.NUMBER
-                val effectiveAutoCorrect = if (isCommitKey &&
-                    inputSnapshot.composingWord.isNotEmpty() &&
-                    latestSuggestedWord != inputSnapshot.composingWord
-                ) {
-                    computeSuggestionsSync(inputSnapshot.composingWord)
-                } else {
-                    currentAutoCorrect
+                val effectiveAutoCorrect = when {
+                    isCommitKey && inputSnapshot.composingWord.isNotEmpty() &&
+                        latestSuggestedWord != inputSnapshot.composingWord ->
+                        computeSuggestionsSync(inputSnapshot.composingWord)
+                    isCommitKey && inputSnapshot.composingWord.isEmpty() &&
+                        key.role == KeyRole.SPACE &&
+                        !inputSnapshot.isPrivateField && settings.autoCorrect -> {
+                        // Fallback for editors (Facebook, Discord, React Native, WebViews) that strip
+                        // composing spans mid-word: resolve the trailing word directly before Space!
+                        val before = inputBridge.getTextBeforeCursor(40)
+                        val tailWord = extractTrailingNonSpaceWord(before)
+                        if (tailWord.isNotEmpty()) computeSuggestionsSync(tailWord) else null
+                    }
+                    else -> currentAutoCorrect
                 }
 
-                inputSnapshot = inputController.onKeyPressed(
+                inputSnapshot = mutateController {
+                    inputController.onKeyPressed(
                     key = key,
                     bridge = inputBridge,
                     settings = settings,
                     autoCorrectCandidate = effectiveAutoCorrect,
-                    expansionLookup = { word -> expansionsCache[word] ?: pcReplacementRules[word] },
+                    expansionLookup = { word ->
+                        expansionsCache[word]
+                            ?: expansionsCache[word.lowercase()]
+                            ?: pcReplacementRules[word]
+                            ?: pcReplacementRules[word.lowercase()]
+                    },
                     retroactiveLookup = { prev, cur ->
                         if (lastWordUserLocked) {
                             null
@@ -897,13 +1352,13 @@ class CornerstoneImeService :
                         pendingCleanTouchSamples.clear()
                         scheduleStatsSave()
                     },
-                )
+                    )
+                }
                 if (inputSnapshot.composingWord.isEmpty()) {
                     composingTapPoints.clear()
                     pendingCleanTouchSamples.clear()
                 }
-                refreshSuggestions()
-                scheduleLmJudge()
+                refreshSuggestions(scheduleJudgeAfter = true)
             }
         }
     }
@@ -917,12 +1372,15 @@ class CornerstoneImeService :
             lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
         }
 
+        invalidateInputWork()
+        dictationCoordinator.onFieldChanged()
+        lastCommittedVoiceText = null
+        pendingVoiceAgentId = null
         refreshTheme()
         activePanel = ActivePanel.KEYBOARD
         internalInputRequest = null
         pendingAiFix = null
         inlineAutofillViews.clear()
-        dictationCoordinator.clearBanner()
 
         val fieldCtx = AndroidInputBridge.classifyFieldContext(editorInfo)
         val imeAction = AndroidInputBridge.classifyImeAction(editorInfo)
@@ -947,7 +1405,10 @@ class CornerstoneImeService :
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
-        dictationCoordinator.cancelAll()
+        invalidateInputWork()
+        dictationCoordinator.onFieldChanged()
+        lastCommittedVoiceText = null
+        pendingVoiceAgentId = null
         internalInputRequest = null
         // Keyboard hide = a natural flush point for learned touch data & stats
         serviceScope.launch {
@@ -968,11 +1429,38 @@ class CornerstoneImeService :
         candidatesEnd: Int,
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
-        if (candidatesStart == -1 && candidatesEnd == -1 && inputSnapshot.composingWord.isNotEmpty()) {
+        if (controllerMutationDepth > 0) {
+            selectionValidationPending = true
+            return
+        }
+        validateSuggestionsFreshness()
+        // Fresh editor snapshots invalidate stale swipes at capture/commit. Selection callbacks must
+        // not cancel next-word suggestions or queued gestures after Cornerstone's own typing commits.
+        // However, if the user taps anywhere away from the end of an active composing span (e.g.
+        // tapping mid-text and then tapping back to the end), Android keeps candidatesStart/End
+        // alive until finishComposingText() is called — failing to finish it yanks the cursor back
+        // to the old mid-text span on the very next keystroke!
+        val cursorLeftComposingEnd = candidatesStart == -1 || candidatesEnd == -1 ||
+            newSelStart != newSelEnd ||
+            newSelStart != candidatesEnd ||
+            newSelEnd != candidatesEnd
+        if (inputSnapshot.composingWord.isNotEmpty() && cursorLeftComposingEnd) {
+            invalidateSuggestionWork()
+            syncControllerPrivacy()
             composingTapPoints.clear()
             pendingCleanTouchSamples.clear()
-            inputSnapshot = inputController.onCursorOrSelectionChanged(inputBridge, settings)
+            inputSnapshot = mutateController {
+                inputController.onCursorOrSelectionChanged(inputBridge, settings)
+            }
+            val before = inputBridge.getTextBeforeCursor(80)
+            lastPreviousWord = extractPreviousWord(before)
+            lastPrevPrevWord = extractSecondToLastWord(before)
             refreshSuggestions()
+        } else if (candidatesStart >= 0 && candidatesEnd >= 0 &&
+            (newSelStart != candidatesEnd || newSelEnd != candidatesEnd)
+        ) {
+            // Clear any orphaned composing span in the editor if the user moved the cursor off it.
+            inputBridge.finishComposingText()
         }
     }
 
@@ -982,6 +1470,7 @@ class CornerstoneImeService :
     }
 
     override fun onDestroy() {
+        if (::neuralSwipeEngine.isInitialized) neuralSwipeEngine.close()
         themeWatcher.stop()
         clipboardStore.stop()
         dictationCoordinator.cancelAll()
@@ -1020,10 +1509,24 @@ class CornerstoneImeService :
         }
         composingTapPoints.clear()
         pendingCleanTouchSamples.clear()
-        predictionEngine.recordCommittedWord(word, lastPreviousWord, inputSnapshot.isPrivateField)
+        predictionEngine.recordCommittedWord(
+            word,
+            lastPreviousWord,
+            inputSnapshot.isPrivateField || settings.incognitoMode,
+        )
         lastPrevPrevWord = lastPreviousWord
         lastPreviousWord = word
         lastWordUserLocked = userLocked
+        inputController.recordUndoPoint(inputBridge)
+    }
+
+    /** Learn a corrected swipe against the word before the original guess, never guess -> correction. */
+    private fun onSwipeAlternativeCommitted(word: String) {
+        if (!inputSnapshot.isPrivateField && !settings.incognitoMode) {
+            predictionEngine.recordCommittedWord(word, lastPrevPrevWord, isPrivate = false)
+        }
+        lastPreviousWord = word
+        lastWordUserLocked = true
         inputController.recordUndoPoint(inputBridge)
     }
 
@@ -1043,9 +1546,113 @@ class CornerstoneImeService :
         }
     }
 
-    /** Fast (< 0.4 ms) synchronous fallback used only when a commit key arrives ahead of async suggest. */
+    private fun currentLmKey(
+        composing: String,
+        previousWord: String? = lastPreviousWord,
+    ): String = "$inputGeneration|${previousWord?.trim()?.lowercase().orEmpty()}|${composing.lowercase()}"
+
+    private fun clearLmResult() {
+        lmCorrectedWord = null
+        lmCorrectedFor = null
+        lmResultKey = null
+    }
+
+    /** Invalidate every asynchronous result when the field or privacy context changes. */
+    private fun invalidateInputWork() {
+        inputGeneration++
+        swipeGeneration++
+        swipePreviewGen++
+        swipePreviewJob?.cancel()
+        swipePreviewWord = null
+        invalidateSuggestionWork()
+    }
+
+    private fun suggestionsOwnerMatches(
+        expectedSnapshot: EditorSnapshot?,
+        expectedGeneration: Long,
+        expectedFieldGeneration: Long,
+        expectedPrivate: Boolean,
+    ): Boolean {
+        if (expectedPrivate || inputSnapshot.isPrivateField || settings.incognitoMode ||
+            expectedFieldGeneration != inputGeneration || isExternalWriteBlocked() ||
+            expectedGeneration != dictationCoordinator.externalGeneration
+        ) {
+            return false
+        }
+        if (internalInputRequest != null) return true
+        val expected = expectedSnapshot ?: return false
+        if (!expected.isUsableForTyping) return false
+        val current = inputBridge.captureEditorSnapshot() ?: return false
+        if (!current.isUsableForTyping) return false
+        if (expected.isComplete && current.isComplete) return current == expected
+        return expected.isContextVerified && current.isContextVerified &&
+            expected.selectionStart == current.selectionStart &&
+            expected.selectionEnd == current.selectionEnd &&
+            expected.textBefore == current.textBefore &&
+            expected.textAfter == current.textAfter
+    }
+
+    private fun validateSuggestionsFreshness() {
+        if (suggestions.isEmpty() && currentAutoCorrect == null && suggestJob?.isActive != true) return
+        if (!suggestionsOwnerMatches(
+                suggestionsEditorSnapshot,
+                suggestionsExternalGeneration,
+                suggestionsFieldGeneration,
+                suggestionsPrivate,
+            )
+        ) {
+            invalidateSuggestionWork()
+        }
+    }
+
+    /** Clear suggestion work without invalidating the next gesture in an ordered swipe chain. */
+    private fun invalidateSuggestionWork() {
+        suggestionsEditorSnapshot = null
+        suggestionsExternalGeneration = -1L
+        suggestionsFieldGeneration = -1L
+        suggestionsPrivate = true
+        suggestGen++
+        suggestJob?.cancel()
+        lmGeneration++
+        lmJob?.cancel()
+        clearLmResult()
+        latestSuggestedWord = null
+        currentAutoCorrect = null
+        suggestions = emptyList()
+    }
+
+    /** Fast synchronous fallback used only when a commit key arrives ahead of async suggest. */
     private fun computeSuggestionsSync(composing: String): String? {
-        if (!settings.showSuggestions || inputSnapshot.isPrivateField || composing.isEmpty()) return null
+        if (!settings.showSuggestions || inputSnapshot.isPrivateField || composing.isEmpty()) {
+            suggestionsEditorSnapshot = null
+            suggestionsExternalGeneration = -1L
+            suggestionsFieldGeneration = -1L
+            suggestionsPrivate = true
+            suggestGen++
+            suggestJob?.cancel()
+            latestSuggestedWord = null
+            currentAutoCorrect = null
+            suggestions = emptyList()
+            return null
+        }
+        val gen = ++suggestGen
+        val fieldGeneration = inputGeneration
+        suggestJob?.cancel()
+        val ownerSnapshot = if (internalInputRequest == null) inputBridge.captureEditorSnapshot() else null
+        val ownerGeneration = dictationCoordinator.externalGeneration
+        val ownerPrivate = inputSnapshot.isPrivateField || settings.incognitoMode
+        suggestionsEditorSnapshot = ownerSnapshot
+        suggestionsExternalGeneration = ownerGeneration
+        suggestionsFieldGeneration = fieldGeneration
+        suggestionsPrivate = ownerPrivate
+        if (internalInputRequest == null &&
+            (ownerSnapshot == null || !ownerSnapshot.isUsableForTyping || isExternalWriteBlocked())
+        ) {
+            suggestions = emptyList()
+            currentAutoCorrect = null
+            latestSuggestedWord = null
+            return null
+        }
         val started = System.nanoTime()
         val result = predictionEngine.suggest(
             composingWord = composing,
@@ -1056,6 +1663,9 @@ class CornerstoneImeService :
             keyGeometry = keyGeometry,
         )
         typingStats.recordSuggestLatency(System.nanoTime() - started)
+        if (gen != suggestGen || fieldGeneration != inputGeneration ||
+            !suggestionsOwnerMatches(ownerSnapshot, ownerGeneration, fieldGeneration, ownerPrivate)
+        ) return null
         val (items, autoCorrect) = applyLmOverlay(composing, result.items, result.autoCorrectWord)
         suggestions = items
         currentAutoCorrect = autoCorrect
@@ -1068,46 +1678,64 @@ class CornerstoneImeService :
         baseItems: List<SuggestionItem>,
         baseAutoCorrect: String?,
     ): Pair<List<SuggestionItem>, String?> {
-        var items = baseItems
-        var autoCorrect = baseAutoCorrect
-        val lm = lmCorrectedWord
-        if (lm != null && composing.isNotEmpty() && lmCorrectedFor == composing.lowercase()) {
-            if (lm == composing.lowercase()) {
-                autoCorrect = null
-            } else if (settings.autoCorrect) {
-                autoCorrect = lm
-            }
-            if (lm != composing.lowercase()) {
-                val merged = ArrayList<SuggestionItem>(items.size + 1)
-                merged.add(SuggestionItem(lm, isAutoCorrect = settings.autoCorrect))
-                for (item in items) {
-                    if (merged.size >= 3) break
-                    if (item.word.lowercase() != lm) merged.add(item.copy(isAutoCorrect = false))
-                }
-                items = merged
-            }
-        }
-        return items to autoCorrect
+        val result = LmCorrectionOverlay.apply(
+            composing = composing,
+            baseItems = baseItems,
+            baseAutoCorrect = baseAutoCorrect,
+            lmWord = lmCorrectedWord.takeIf { lmResultKey == currentLmKey(composing) },
+            lmFor = lmCorrectedFor,
+            autoCorrectEnabled = settings.autoCorrect,
+        )
+        return result.items to result.autoCorrectWord
     }
 
     /**
      * Non-blocking suggestion computation off the main thread (Dispatchers.Default) with a
      * generation counter so rapid typing never stalls the UI frame.
      */
-    private fun refreshSuggestions() {
+    private fun refreshSuggestions(scheduleJudgeAfter: Boolean = false) {
+        val gen = ++suggestGen
         suggestJob?.cancel()
+        val composing = inputSnapshot.composingWord
+        val prevWord = lastPreviousWord
+        val requestKey = currentLmKey(composing, prevWord)
+        if (lmResultKey != null && lmResultKey != requestKey) clearLmResult()
+
         if (!settings.showSuggestions || inputSnapshot.isPrivateField) {
+            suggestionsEditorSnapshot = null
+            suggestionsExternalGeneration = -1L
+            suggestionsFieldGeneration = -1L
+            suggestionsPrivate = true
+            lmGeneration++
+            lmJob?.cancel()
+            clearLmResult()
             suggestions = emptyList()
             currentAutoCorrect = null
             latestSuggestedWord = null
             return
         }
-        val composing = inputSnapshot.composingWord
-        val prevWord = lastPreviousWord
+        val fieldGeneration = inputGeneration
         val autoCorrectEnabled = settings.autoCorrect
         val tapSnapshot = if (composingTapPoints.size == composing.length) composingTapPoints.toList() else emptyList()
         val geomSnapshot = keyGeometry
-        val gen = ++suggestGen
+        val ownerSnapshot = if (internalInputRequest == null) inputBridge.captureEditorSnapshot() else null
+        val ownerGeneration = dictationCoordinator.externalGeneration
+        val ownerPrivate = inputSnapshot.isPrivateField || settings.incognitoMode
+        suggestionsEditorSnapshot = ownerSnapshot
+        suggestionsExternalGeneration = ownerGeneration
+        suggestionsFieldGeneration = fieldGeneration
+        suggestionsPrivate = ownerPrivate
+        if (internalInputRequest == null &&
+            (ownerSnapshot == null || !ownerSnapshot.isUsableForTyping || isExternalWriteBlocked())
+        ) {
+            lmGeneration++
+            lmJob?.cancel()
+            clearLmResult()
+            suggestions = emptyList()
+            currentAutoCorrect = null
+            latestSuggestedWord = null
+            return
+        }
 
         suggestJob = serviceScope.launch(Dispatchers.Default) {
             val started = System.nanoTime()
@@ -1122,11 +1750,15 @@ class CornerstoneImeService :
             val elapsed = System.nanoTime() - started
             typingStats.recordSuggestLatency(elapsed)
             withContext(Dispatchers.Main.immediate) {
-                if (gen != suggestGen) return@withContext
+                if (gen != suggestGen || fieldGeneration != inputGeneration ||
+                    inputSnapshot.composingWord != composing || lastPreviousWord != prevWord ||
+                    !suggestionsOwnerMatches(ownerSnapshot, ownerGeneration, fieldGeneration, ownerPrivate)
+                ) return@withContext
                 val (items, autoCorrect) = applyLmOverlay(composing, result.items, result.autoCorrectWord)
                 suggestions = items
                 currentAutoCorrect = autoCorrect
                 latestSuggestedWord = composing
+                if (scheduleJudgeAfter) scheduleLmJudge()
             }
         }
     }
@@ -1138,28 +1770,30 @@ class CornerstoneImeService :
      */
     private fun scheduleLmJudge() {
         lmJob?.cancel()
+        val generation = ++lmGeneration
         if (!settings.onDeviceLmEnabled) {
-            lmCorrectedWord = null
-            lmCorrectedFor = null
+            clearLmResult()
             return
         }
         val composing = inputSnapshot.composingWord
         if (composing.length < 2 || inputSnapshot.isPrivateField || !settings.showSuggestions) {
-            lmCorrectedWord = null
-            lmCorrectedFor = null
+            clearLmResult()
             return
         }
         val lower = composing.lowercase()
-        // Already judged this exact word?
-        if (lmCorrectedFor == lower && lmCorrectedWord != null) return
-        // Common exact word with nothing to fix: no reason to burn battery
+        val previousSnapshot = lastPreviousWord
+        val fieldGeneration = inputGeneration
+        val requestKey = currentLmKey(composing, previousSnapshot)
+        // Already judged this exact word in this exact field/context.
+        if (lmResultKey == requestKey && lmCorrectedWord != null) return
+        // Common exact word with nothing to fix: no reason to burn battery.
         val topWord = suggestions.firstOrNull()?.word?.lowercase()
         if (currentAutoCorrect == null && topWord == lower) {
-            lmCorrectedWord = null
-            lmCorrectedFor = null
+            clearLmResult()
             return
         }
         if (!LmAutocorrect.isModelAvailable(this)) {
+            clearLmResult()
             android.util.Log.i("LmAutocorrect", "skip '$composing': model not found at ${getExternalFilesDir(null)?.absolutePath}/models")
             return
         }
@@ -1174,6 +1808,7 @@ class CornerstoneImeService :
 
         lmJob = serviceScope.launch {
             delay(140L)
+            if (generation != lmGeneration || fieldGeneration != inputGeneration) return@launch
             val before = inputBridge.getTextBeforeCursor(160)
             val contextBefore = if (before.endsWith(composing, ignoreCase = true)) {
                 before.dropLast(composing.length)
@@ -1190,17 +1825,19 @@ class CornerstoneImeService :
                     candidates = options,
                 )
             }
+            if (generation != lmGeneration || fieldGeneration != inputGeneration ||
+                requestKey != currentLmKey(inputSnapshot.composingWord, lastPreviousWord) ||
+                inputSnapshot.composingWord != wordSnapshot
+            ) return@launch
             typingStats.recordLmRun(System.nanoTime() - started)
             scheduleStatsSave()
             if (picked == null) return@launch
-            // Only trust the verdict if the word being typed is still the same one
-            if (inputSnapshot.composingWord.equals(wordSnapshot, ignoreCase = false)) {
-                lmCorrectedWord = picked
-                lmCorrectedFor = wordSnapshot.lowercase()
-                typingStats.recordLmVerdict(veto = picked == wordSnapshot.lowercase())
-                scheduleStatsSave()
-                refreshSuggestions()
-            }
+            lmCorrectedWord = picked
+            lmCorrectedFor = wordSnapshot.lowercase()
+            lmResultKey = requestKey
+            typingStats.recordLmVerdict(veto = picked == wordSnapshot.lowercase())
+            scheduleStatsSave()
+            refreshSuggestions()
         }
     }
 
@@ -1222,48 +1859,86 @@ class CornerstoneImeService :
     }
 
     private fun runAiFix(capture: AiFixEngine.SentenceCapture) {
-        if (aiFixBusy || inputSnapshot.isPrivateField) return
+        if (aiFixBusy || inputSnapshot.isPrivateField || dictationCoordinator.isExternalActive()) return
+        val owner = currentEditorWriteOwner()
+        if (!canWriteAsync(owner)) return
         aiFixBusy = true
         serviceScope.launch {
-            val candidate: String? = if (settings.aiFixOnlineEnabled && (settings.agentHubEndpoint.isNotBlank() || settings.agentHubHosts.isNotEmpty())) {
-                val res = withContext(Dispatchers.IO) {
-                    AgentHubClient.sendSentenceFix(
-                        sentence = capture.sentence,
-                        hubEndpoint = settings.agentHubEndpoint,
-                        hubBearerToken = settings.agentHubToken,
-                        knownHubEndpoints = settings.agentHubHosts,
-                    )
+            try {
+                val candidate: String? = if (settings.aiFixOnlineEnabled && (settings.agentHubEndpoint.isNotBlank() || settings.agentHubHosts.isNotEmpty())) {
+                    val res = withContext(Dispatchers.IO) {
+                        AgentHubClient.sendSentenceFix(
+                            sentence = capture.sentence,
+                            hubEndpoint = settings.agentHubEndpoint,
+                            hubBearerToken = settings.agentHubToken,
+                            knownHubEndpoints = settings.agentHubHosts,
+                        )
+                    }
+                    when (res) {
+                        is AgentCallResult.Success -> res.answer
+                        else -> AiFixEngine.offlineLocalPolish(capture.sentence, pcReplacementRules)
+                    }
+                } else {
+                    AiFixEngine.offlineLocalPolish(capture.sentence, pcReplacementRules)
                 }
-                when (res) {
-                    is AgentCallResult.Success -> res.answer
-                    else -> AiFixEngine.offlineLocalPolish(capture.sentence, pcReplacementRules)
-                }
-            } else {
-                AiFixEngine.offlineLocalPolish(capture.sentence, pcReplacementRules)
-            }
 
-            aiFixBusy = false
-            pendingAiFix = null
-            if (!candidate.isNullOrBlank()) {
+                if (!settings.aiFixEnabled || candidate.isNullOrBlank() || !canWriteAsync(owner)) {
+                    return@launch
+                }
                 when (val verdict = AiFixEngine.validateFix(capture.sentence, candidate)) {
                     is AiFixEngine.GuardVerdict.Accepted -> {
                         val nowBefore = inputBridge.getTextBeforeCursor(
                             capture.sentence.length + capture.trailingWhitespace.length + 12
                         )
-                        if (AiFixEngine.isSafeToReplace(nowBefore, capture)) {
-                            inputBridge.deleteSurroundingTextInCodePoints(capture.deleteCodePoints, 0)
-                            inputBridge.commitText(verdict.corrected + capture.trailingWhitespace, 1)
+                        if (!AiFixEngine.isSafeToReplace(nowBefore, capture)) return@launch
+                        val preDelete = currentEditorWriteOwner()
+                        val beforeSnapshot = preDelete.editorSnapshot
+                        val deletedCodeUnits = (capture.sentence + capture.trailingWhitespace).length
+                        if (!EditorWriteOwnership.canWrite(owner, preDelete) || beforeSnapshot == null ||
+                            deletedCodeUnits > beforeSnapshot.textBefore.length || !canWriteAsync(preDelete)
+                        ) {
+                            return@launch
+                        }
+
+                        inputBridge.deleteSurroundingTextInCodePoints(capture.deleteCodePoints, 0)
+                        val postDelete = currentEditorWriteOwner()
+                        if (!EditorWriteOwnership.sameContext(preDelete, postDelete) ||
+                            !EditorWriteDelta.expectedDeletion(
+                                beforeSnapshot,
+                                postDelete.editorSnapshot,
+                                deletedCodeUnits,
+                            ) || !canWriteAsync(postDelete)
+                        ) {
+                            return@launch
+                        }
+
+                        val inserted = verdict.corrected + capture.trailingWhitespace
+                        inputBridge.commitText(inserted, 1)
+                        val postCommit = currentEditorWriteOwner()
+                        if (!EditorWriteOwnership.sameContext(postDelete, postCommit) ||
+                            !EditorWriteDelta.expectedInsertion(
+                                postDelete.editorSnapshot,
+                                postCommit.editorSnapshot,
+                                inserted,
+                            )
+                        ) {
+                            android.util.Log.w("CornerstoneAiFix", "Post-write delta could not be verified")
                         }
                     }
                     is AiFixEngine.GuardVerdict.Rejected -> {
                         // Silently keep user's exact text when guard rejects a paraphrase/negation/number drift.
                     }
                 }
+            } finally {
+                aiFixBusy = false
+                if (pendingAiFix == capture) pendingAiFix = null
             }
         }
     }
 
     private fun handleVoiceIntent(intent: VoiceIntent) {
+        syncControllerPrivacy()
+        if (inputSnapshot.isPrivateField || dictationCoordinator.isExternalActive()) return
         val voiceTargetAgent = pendingVoiceAgentId
         pendingVoiceAgentId = null
 
@@ -1301,7 +1976,9 @@ class CornerstoneImeService :
     }
 
     private fun sendSpokenPromptToAgent(agentId: String, prompt: String) {
-        if (inputSnapshot.isPrivateField || prompt.isBlank()) return
+        syncControllerPrivacy()
+        if (inputSnapshot.isPrivateField || prompt.isBlank() || dictationCoordinator.isExternalActive()) return
+        val owner = currentEditorWriteOwner()
         activePanel = ActivePanel.AGENT_HUB
         threadStore.append(agentId, AgentTurn(fromUser = true, text = prompt, label = "Voice"))
         serviceScope.launch {
@@ -1318,7 +1995,22 @@ class CornerstoneImeService :
             when (res) {
                 is AgentCallResult.Success -> {
                     threadStore.append(agentId, AgentTurn(fromUser = false, text = res.answer, label = "Voice"))
-                    inputBridge.commitText(res.answer, 1)
+                    val preWrite = currentEditorWriteOwner()
+                    if (res.answer.isNotEmpty() &&
+                        EditorWriteOwnership.canWrite(owner, preWrite) && canWriteAsync(preWrite)
+                    ) {
+                        inputBridge.commitText(res.answer, 1)
+                        val postWrite = currentEditorWriteOwner()
+                        if (!EditorWriteOwnership.sameContext(preWrite, postWrite) ||
+                            !EditorWriteDelta.expectedInsertion(
+                                preWrite.editorSnapshot,
+                                postWrite.editorSnapshot,
+                                res.answer,
+                            )
+                        ) {
+                            android.util.Log.w("CornerstoneAgent", "Voice answer post-write delta could not be verified")
+                        }
+                    }
                 }
                 else -> {
                     val msg = AgentHubClient.humanErrorMessage(res, agentId)
@@ -1346,20 +2038,38 @@ class CornerstoneImeService :
     }
 
     private fun commitGifToEditor(gif: GifItem) {
+        syncControllerPrivacy()
+        if (inputSnapshot.isSensitiveField || dictationCoordinator.isExternalActive()) return
         val editorInfo = currentInputEditorInfo ?: return
         val ic = currentInputConnection ?: return
+        val owner = currentEditorWriteOwner()
         val mimes = EditorInfoCompat.getContentMimeTypes(editorInfo)
         val acceptsGif = mimes.any { it.equals("image/gif", ignoreCase = true) || it == "image/*" }
         serviceScope.launch {
-            if (!acceptsGif) {
+            fun commitUrl() {
+                val preWrite = currentEditorWriteOwner()
+                if (!EditorWriteOwnership.canWrite(owner, preWrite) || !canWriteAsync(preWrite)) return
                 inputBridge.commitText(gif.mediaUrl, 1)
                 activePanel = ActivePanel.KEYBOARD
+                val postWrite = currentEditorWriteOwner()
+                if (!EditorWriteOwnership.sameContext(preWrite, postWrite) ||
+                    !EditorWriteDelta.expectedInsertion(
+                        preWrite.editorSnapshot,
+                        postWrite.editorSnapshot,
+                        gif.mediaUrl,
+                    )
+                ) {
+                    android.util.Log.w("CornerstoneGif", "URL fallback post-write delta could not be verified")
+                }
+            }
+
+            if (!acceptsGif) {
+                commitUrl()
                 return@launch
             }
             val file = withContext(Dispatchers.IO) { GifClient.downloadGifToCache(this@CornerstoneImeService, gif) }
             if (file == null) {
-                inputBridge.commitText(gif.mediaUrl, 1)
-                activePanel = ActivePanel.KEYBOARD
+                commitUrl()
                 return@launch
             }
             val uri = FileProvider.getUriForFile(this@CornerstoneImeService, "$packageName.fileprovider", file)
@@ -1369,17 +2079,31 @@ class CornerstoneImeService :
             } else {
                 0
             }
-            InputConnectionCompat.commitContent(ic, editorInfo, info, flags, null)
-            activePanel = ActivePanel.KEYBOARD
+            val preWrite = currentEditorWriteOwner()
+            if (!EditorWriteOwnership.canWrite(owner, preWrite) || !canWriteAsync(preWrite)) return@launch
+            if (InputConnectionCompat.commitContent(ic, editorInfo, info, flags, null)) {
+                activePanel = ActivePanel.KEYBOARD
+            }
         }
     }
 
     private fun handleBannerAction(action: BannerAction) {
+        syncControllerPrivacy()
         dictationCoordinator.clearBanner()
         when (action) {
             BannerAction.OPEN_ACCESSIBILITY_SETTINGS -> WisprFlowBridge.openAccessibilitySettings(this)
             BannerAction.OPEN_WISPR_APP -> WisprFlowBridge.openWisprApp(this)
             BannerAction.OPEN_DICTATION_SETTINGS -> openSettingsActivity()
+            BannerAction.USE_ANDROID_VOICE -> dictationCoordinator.startFallback(
+                DictationBackendType.ANDROID_SPEECH,
+                settings,
+                inputSnapshot.isPrivateField,
+            )
+            BannerAction.USE_PC_DICTATION -> dictationCoordinator.startFallback(
+                DictationBackendType.PC_BRIDGE,
+                settings,
+                inputSnapshot.isPrivateField,
+            )
             BannerAction.NONE -> Unit
         }
     }
@@ -1389,6 +2113,15 @@ class CornerstoneImeService :
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         startActivity(intent)
+    }
+
+    private fun extractTrailingNonSpaceWord(beforeCursor: String): String {
+        if (beforeCursor.isEmpty()) return ""
+        val last = beforeCursor.last()
+        if (!last.isLetter() && last != '\'') return ""
+        var i = beforeCursor.lastIndex
+        while (i >= 0 && (beforeCursor[i].isLetter() || beforeCursor[i] == '\'')) i--
+        return beforeCursor.substring(i + 1)
     }
 
     private fun extractPreviousWord(beforeCursor: String): String? {

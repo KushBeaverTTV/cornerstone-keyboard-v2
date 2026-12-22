@@ -2,11 +2,13 @@ package com.cornerstone.keyboard.dictation
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.Rect
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.speech.RecognitionService
@@ -16,7 +18,11 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 
 sealed class WisprTriggerResult {
-    data class Triggered(val method: String) : WisprTriggerResult()
+    data class Triggered(
+        val method: String,
+        val requiresUserCompletion: Boolean = false,
+    ) : WisprTriggerResult()
+    data object AppLaunched : WisprTriggerResult()
     data object NotInstalled : WisprTriggerResult()
     data object BridgeNotEnabled : WisprTriggerResult()
     data object BubbleNotVisible : WisprTriggerResult()
@@ -26,6 +32,7 @@ sealed class WisprTriggerResult {
 data class WisprDiagnostics(
     val installed: Boolean,
     val versionName: String?,
+    val wisprAccessibilityEnabled: Boolean,
     val bridgeEnabled: Boolean,
     val bridgeConnected: Boolean,
     val bubbleVisibleNow: Boolean,
@@ -36,18 +43,19 @@ data class WisprDiagnostics(
 )
 
 /**
- * Privacy-locked Accessibility bridge whose sole purpose is triggering Wispr Flow's
- * floating dictation bubble the instant the user presses Cornerstone Keyboard's
- * right-side Flow button.
+ * Optional legacy Accessibility bridge for Wispr Flow's floating bubble.
  *
- * Verified against `com.wispr.flowapp` on Android 16 (Motorola Razr Plus 2025):
- * Wispr Flow creates two SYSTEM_ALERT_WINDOW overlays — a compact ~197x197 floating
- * bubble and a full-width bottom status/dismiss bar. This service explicitly targets
- * ONLY the compact floating bubble window and dispatches a clean 45 ms tap gesture
- * directly onto its center so Wispr Flow's touch/tap listener fires immediately
- * without losing focus in the text field.
+ * This is not a verified public Wispr API. It is disabled by default in Cornerstone settings.
+ * When explicitly enabled, it only targets a live, compact Wispr overlay. It never uses cached
+ * coordinates and never falls back to Wispr's full-width status/dismiss bar.
  */
 class CornerstoneWisprBridgeService : AccessibilityService() {
+
+    private data class BubbleWindow(
+        val root: AccessibilityNodeInfo,
+        val bounds: Rect,
+        val layer: Int,
+    )
 
     @Volatile
     private var lastBubbleBounds: Rect? = null
@@ -55,79 +63,76 @@ class CornerstoneWisprBridgeService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
-        Log.i(TAG, "Cornerstone Wispr Link connected")
+        Log.i(TAG, "Cornerstone Wispr Link connected (legacy mode)")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Track bubble position passively when Wispr updates its own window
         if (event?.packageName?.toString() == WISPR_PACKAGE) {
-            findWisprBubbleWindow()?.let { (_, bounds) ->
-                if (!bounds.isEmpty) lastBubbleBounds = Rect(bounds)
+            findWisprBubbleWindow()?.let { match ->
+                if (!match.bounds.isEmpty) lastBubbleBounds = Rect(match.bounds)
             }
         }
     }
 
     override fun onInterrupt() = Unit
 
+    override fun onUnbind(intent: Intent?): Boolean {
+        if (instance === this) instance = null
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
         if (instance === this) instance = null
+        lastBubbleBounds = null
         super.onDestroy()
     }
 
     fun isWisprBubbleVisible(): Boolean = findWisprBubbleWindow() != null
 
     fun currentBubbleBoundsSummary(): String {
-        val live = findWisprBubbleWindow()?.second
+        val live = findWisprBubbleWindow()?.bounds
         val b = live ?: lastBubbleBounds
         return if (b != null && !b.isEmpty) {
-            "${b.left},${b.top}..${b.right},${b.bottom} (${b.width()}x${b.height()})"
+            val suffix = if (live == null) " (last seen)" else ""
+            "${b.left},${b.top}..${b.right},${b.bottom} (${b.width()}x${b.height()})$suffix"
         } else {
-            "not found yet"
+            "not found"
         }
     }
 
     /**
-     * Activates Wispr Flow's floating bubble immediately while keeping the keyboard
-     * open and the text field focused.
+     * Dispatch a tap only to a currently visible compact bubble. The result means dispatch was
+     * accepted, not that Wispr entered listening mode; Wispr remains the owner of that state.
      */
     fun triggerWisprBubbleNow(): WisprTriggerResult {
-        val found = findWisprBubbleWindow()
-        val targetBounds = if (found != null) {
-            val (root, winBounds) = found
-            val nodeBounds = findTightBubbleBounds(root, winBounds)
-            if (!nodeBounds.isEmpty) {
-                lastBubbleBounds = Rect(nodeBounds)
-            }
-            nodeBounds
-        } else {
-            lastBubbleBounds?.takeIf { !it.isEmpty }
-        }
+        val found = findWisprBubbleWindow() ?: return WisprTriggerResult.BubbleNotVisible
+        val targetBounds = findTightBubbleBounds(found.root, found.bounds)
+        if (targetBounds.isEmpty) return WisprTriggerResult.BubbleNotVisible
 
-        if (targetBounds == null || targetBounds.isEmpty) {
-            Log.w(TAG, "Wispr bubble window not found in ${windows?.size ?: 0} windows")
-            return WisprTriggerResult.BubbleNotVisible
-        }
-
-        // Primary trigger: real 45ms touch gesture at the exact center of Wispr's floating bubble.
-        // Wispr's floating bubble uses touch/drag/tap handling, so a synthetic tap reliably triggers
-        // hands-free dictation right in place without stealing text-field focus.
         val cx = targetBounds.exactCenterX()
         val cy = targetBounds.exactCenterY()
         return try {
             val path = Path().apply { moveTo(cx, cy) }
             val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
             val gesture = GestureDescription.Builder().addStroke(stroke).build()
-            val ok = dispatchGesture(gesture, null, null)
+            val callback = object : AccessibilityService.GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    Log.i(TAG, "Wispr bubble gesture completed")
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    Log.w(TAG, "Wispr bubble gesture cancelled")
+                }
+            }
+            val ok = dispatchGesture(gesture, callback, null)
             if (ok) {
-                Log.i(TAG, "Dispatched instant Wispr bubble tap at ($cx, $cy) bounds=$targetBounds")
-                WisprTriggerResult.Triggered("Wispr bubble tap")
+                Log.i(TAG, "Dispatched Wispr bubble tap at ($cx, $cy), bounds=$targetBounds")
+                WisprTriggerResult.Triggered("Wispr bubble tap dispatched")
             } else {
-                // Fallback: try direct Accessibility ACTION_CLICK on clickable node
-                val root = found?.first
-                val clickable = root?.let { findClickableNode(it) }
+                // Only an explicitly identified Wispr control may receive ACTION_CLICK.
+                val clickable = findClickableNode(found.root)
                 if (clickable != null && clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                    Log.i(TAG, "Triggered Wispr bubble via ACTION_CLICK")
-                    WisprTriggerResult.Triggered("Wispr bubble click")
+                    WisprTriggerResult.Triggered("Wispr bubble click dispatched")
                 } else {
                     WisprTriggerResult.Failed("Gesture dispatch rejected")
                 }
@@ -138,39 +143,27 @@ class CornerstoneWisprBridgeService : AccessibilityService() {
         }
     }
 
-    /**
-     * Finds Wispr Flow's compact floating bubble window (filtering out Wispr's
-     * full-width bottom dismiss/status overlay).
-     */
-    private fun findWisprBubbleWindow(): Pair<AccessibilityNodeInfo, Rect>? {
+    /** Find only a live compact Wispr overlay, choosing the frontmost layer. */
+    private fun findWisprBubbleWindow(): BubbleWindow? {
         val allWindows: List<AccessibilityWindowInfo> = windows ?: return null
         val screenW = resources.displayMetrics.widthPixels.coerceAtLeast(360)
-        val compactMatches = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
-        val fallbackMatches = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
+        val compactMatches = mutableListOf<BubbleWindow>()
 
         for (win in allWindows) {
+            // Package names are checked before reading any node text or descriptions.
             val root = win.root ?: continue
             if (root.packageName?.toString() != WISPR_PACKAGE) continue
             val bounds = Rect()
             win.getBoundsInScreen(bounds)
             if (bounds.isEmpty || bounds.width() < 24 || bounds.height() < 24) continue
 
-            // Wispr's floating bubble is a compact square/pill (~140..320px),
-            // whereas its bottom dismiss bar spans nearly full screen width.
             val isCompactBubble = bounds.width() <= (screenW * 0.60f).toInt() &&
                 bounds.height() <= (screenW * 0.60f).toInt()
             if (isCompactBubble) {
-                compactMatches.add(root to bounds)
-            } else {
-                fallbackMatches.add(root to bounds)
+                compactMatches.add(BubbleWindow(root, bounds, win.layer))
             }
         }
-
-        if (compactMatches.isNotEmpty()) {
-            // Pick the compact bubble with the highest layer (most interactive / frontmost)
-            return compactMatches.first()
-        }
-        return fallbackMatches.firstOrNull()
+        return compactMatches.maxByOrNull { it.layer }
     }
 
     private fun findTightBubbleBounds(root: AccessibilityNodeInfo, windowBounds: Rect): Rect {
@@ -183,28 +176,30 @@ class CornerstoneWisprBridgeService : AccessibilityService() {
         return windowBounds
     }
 
+    /** Return only a clickable node explicitly identifying Wispr's mic/flow/dictation control. */
     private fun findClickableNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         val stack = ArrayDeque<AccessibilityNodeInfo>()
         stack.addLast(root)
         var visited = 0
-        var firstClickable: AccessibilityNodeInfo? = null
         while (stack.isNotEmpty() && visited < 48) {
             val node = stack.removeLast()
             visited++
             val bounds = Rect()
             node.getBoundsInScreen(bounds)
             if (node.isVisibleToUser && !bounds.isEmpty && node.isClickable) {
-                val desc = ((node.contentDescription?.toString() ?: "") + " " + (node.text?.toString() ?: "")).lowercase()
-                if (desc.contains("mic") || desc.contains("flow") || desc.contains("record") || desc.contains("dictat") || desc.contains("wispr")) {
+                val desc = ((node.contentDescription?.toString() ?: "") + " " +
+                    (node.text?.toString() ?: "")).lowercase()
+                if (desc.contains("mic") || desc.contains("flow") || desc.contains("record") ||
+                    desc.contains("dictat") || desc.contains("wispr")
+                ) {
                     return node
                 }
-                if (firstClickable == null) firstClickable = node
             }
             for (i in 0 until node.childCount) {
                 node.getChild(i)?.let { stack.addLast(it) }
             }
         }
-        return firstClickable
+        return null
     }
 
     companion object {
@@ -219,35 +214,61 @@ class CornerstoneWisprBridgeService : AccessibilityService() {
     }
 }
 
-/**
- * Coordinates instant Wispr Flow activation from the keyboard's right-side Flow button.
- * Single-writer contract: Wispr Flow injects polished text directly into the focused field.
- */
+/** Coordinates external Wispr Flow activation. Wispr owns its dictation text and stop state. */
 object WisprFlowBridge {
 
     private const val TAG = "WisprFlowBridge"
+    private const val WISPR_BUBBLE_URI = "wispr-flow://open"
+    private const val WISPR_ACCESSIBILITY_SERVICE = "com.wispr.flowapp.service.FlowAccessibilityService"
     const val WISPR_PACKAGE = CornerstoneWisprBridgeService.WISPR_PACKAGE
+    const val WISPR_BUBBLE_DEEP_LINK_METHOD = "Wispr Flow Bubble deep link"
 
     fun isWisprInstalled(context: Context): Boolean = getPackageInfoOrNull(context) != null
 
-    fun isBridgeEnabledInSettings(context: Context): Boolean {
+    fun isBridgeEnabledInSettings(context: Context): Boolean = isAccessibilityServiceEnabled(
+        context,
+        context.packageName,
+        CornerstoneWisprBridgeService::class.java.name,
+    )
+
+    fun isWisprAccessibilityEnabled(context: Context): Boolean = isAccessibilityServiceEnabled(
+        context,
+        WISPR_PACKAGE,
+        WISPR_ACCESSIBILITY_SERVICE,
+    )
+
+    private fun isAccessibilityServiceEnabled(
+        context: Context,
+        packageName: String,
+        className: String,
+    ): Boolean {
         return try {
             val enabled = Settings.Secure.getString(
                 context.contentResolver,
                 Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
             ).orEmpty()
-            val expected = "${context.packageName}/${CornerstoneWisprBridgeService::class.java.name}"
-            val shortExpected = "${context.packageName}/.dictation.CornerstoneWisprBridgeService"
-            enabled.split(':').any { it.equals(expected, ignoreCase = true) || it.equals(shortExpected, ignoreCase = true) }
+            enabled.split(':').any { flattened ->
+                val component = ComponentName.unflattenFromString(flattened)
+                component != null && component.packageName == packageName &&
+                    component.className == className
+            }
         } catch (_: Throwable) {
             false
         }
     }
 
-    fun triggerInstant(context: Context, customIntentAction: String = ""): WisprTriggerResult {
-        if (!isWisprInstalled(context)) {
-            return WisprTriggerResult.NotInstalled
-        }
+    /**
+     * Trigger Wispr using a user-supplied verified intent action when present, or the exported
+     * bubble deep link verified on Wispr 2.9.1. Legacy Accessibility gestures are used only when
+     * explicitly enabled. If the deep link is unavailable, launch the app without claiming that
+     * dictation started.
+     */
+    fun triggerInstant(
+        context: Context,
+        customIntentAction: String = "",
+        allowLegacyBubbleTap: Boolean = false,
+    ): WisprTriggerResult {
+        if (!isWisprInstalled(context)) return WisprTriggerResult.NotInstalled
 
         val custom = customIntentAction.trim()
         if (custom.isNotEmpty()) {
@@ -256,16 +277,34 @@ object WisprFlowBridge {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             if (tryStartActivity(context, intent)) {
-                return WisprTriggerResult.Triggered("Direct Wispr intent")
+                return WisprTriggerResult.Triggered(
+                    method = "Direct Wispr intent",
+                    requiresUserCompletion = true,
+                )
             }
         }
 
-        val bridge = CornerstoneWisprBridgeService.instance
-        if (bridge != null) {
-            return bridge.triggerWisprBubbleNow()
+        if (allowLegacyBubbleTap) {
+            val bridge = CornerstoneWisprBridgeService.instance
+            return if (bridge != null) {
+                bridge.triggerWisprBubbleNow()
+            } else {
+                WisprTriggerResult.BridgeNotEnabled
+            }
         }
 
-        return WisprTriggerResult.BridgeNotEnabled
+        if (isWisprAccessibilityEnabled(context) && openWisprBubble(context)) {
+            return WisprTriggerResult.Triggered(
+                method = WISPR_BUBBLE_DEEP_LINK_METHOD,
+                requiresUserCompletion = true,
+            )
+        }
+
+        return if (openWisprApp(context)) {
+            WisprTriggerResult.AppLaunched
+        } else {
+            WisprTriggerResult.Failed("Wispr Flow could not be opened")
+        }
     }
 
     fun openAccessibilitySettings(context: Context) {
@@ -273,6 +312,15 @@ object WisprFlowBridge {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         tryStartActivity(context, intent)
+    }
+
+    /** Open Wispr's exported bubble link. Wispr may show its home screen before the bubble. */
+    fun openWisprBubble(context: Context): Boolean {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(WISPR_BUBBLE_URI)).apply {
+            setPackage(WISPR_PACKAGE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return tryStartActivity(context, intent)
     }
 
     fun openWisprApp(context: Context): Boolean {
@@ -298,6 +346,7 @@ object WisprFlowBridge {
         return WisprDiagnostics(
             installed = info != null,
             versionName = info?.versionName,
+            wisprAccessibilityEnabled = isWisprAccessibilityEnabled(context),
             bridgeEnabled = isBridgeEnabledInSettings(context),
             bridgeConnected = bridge != null,
             bubbleVisibleNow = bridge?.isWisprBubbleVisible() == true,
@@ -310,6 +359,7 @@ object WisprFlowBridge {
 
     private fun tryStartActivity(context: Context, intent: Intent): Boolean {
         return try {
+            if (intent.resolveActivity(context.packageManager) == null) return false
             context.startActivity(intent)
             true
         } catch (e: Throwable) {

@@ -37,6 +37,7 @@ sealed class DictationUiState {
     data object Idle : DictationUiState()
     data class Listening(val backendLabel: String, val partialText: String = "") : DictationUiState()
     data class Processing(val backendLabel: String) : DictationUiState()
+    data class ExternalActive(val backendLabel: String, val message: String) : DictationUiState()
     data class StatusBanner(
         val message: String,
         val actionLabel: String? = null,
@@ -49,6 +50,8 @@ enum class BannerAction {
     OPEN_ACCESSIBILITY_SETTINGS,
     OPEN_WISPR_APP,
     OPEN_DICTATION_SETTINGS,
+    USE_ANDROID_VOICE,
+    USE_PC_DICTATION,
 }
 
 sealed class VoiceIntent {
@@ -106,7 +109,7 @@ object VoiceCommandParser {
 
 /**
  * Coordinates the pinned right-side dictation button across all backends:
- *  - [DictationBackendType.WISPR_FLOW] (DEFAULT): instant Wispr activation, single-writer.
+ *  - [DictationBackendType.WISPR_FLOW] (DEFAULT): external Wispr ownership with explicit state.
  *  - [DictationBackendType.ANDROID_SPEECH]: built-in Android SpeechRecognizer fallback.
  *  - [DictationBackendType.SYSTEM_VOICE_IME]: switches to Android's system voice IME.
  *  - [DictationBackendType.PC_BRIDGE]: records 16 kHz mono WAV and posts to paired PC bridge.
@@ -117,9 +120,15 @@ class DictationCoordinator(
     private val onStateChange: (DictationUiState) -> Unit,
     private val onVoiceIntent: (VoiceIntent) -> Unit,
     private val replacementsProvider: () -> Map<String, String> = { emptyMap() },
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val wisprTrigger: (Context, String, Boolean) -> WisprTriggerResult = { context, action, legacy ->
+        WisprFlowBridge.triggerInstant(context, action, legacy)
+    },
 ) {
     private var speechRecognizer: SpeechRecognizer? = null
     private var pcRecordingJob: Job? = null
+    private var activeInternalBackend: DictationBackendType? = null
+    private val wisprSessions = WisprSessionController()
     @Volatile
     private var pcRecordingActive: Boolean = false
     private var currentState: DictationUiState = DictationUiState.Idle
@@ -131,29 +140,94 @@ class DictationCoordinator(
         .build()
 
     fun isListeningOrBusy(): Boolean =
-        currentState is DictationUiState.Listening || currentState is DictationUiState.Processing
+        currentState is DictationUiState.Listening ||
+            currentState is DictationUiState.Processing ||
+            wisprSessions.isActive
+
+    fun isExternalActive(): Boolean = wisprSessions.isActive
+    val externalGeneration: Long get() = wisprSessions.generation
 
     fun onDictationButtonPressed(settings: KeyboardSettings, isPrivateField: Boolean) {
-        // Toggle off if already recording via an internal backend
+        // No backend, including external Wispr, may record or inject into a private field.
+        if (isPrivateField) {
+            if (wisprSessions.isActive) {
+                emitState(
+                    DictationUiState.ExternalActive(
+                        backendLabel = "Wispr Flow",
+                        message = "Private field — stop Wispr, then tap this banner to type",
+                    )
+                )
+            } else {
+                cancelAll()
+                emitState(DictationUiState.StatusBanner("Dictation disabled in private/password fields"))
+            }
+            return
+        }
+
+        if (currentState is DictationUiState.Processing) {
+            cancelAll()
+            return
+        }
         if (currentState is DictationUiState.Listening) {
             stopActiveInternalDictation(settings)
             return
         }
 
-        if (isPrivateField && settings.dictationBackend != DictationBackendType.WISPR_FLOW) {
-            emitState(DictationUiState.StatusBanner("Dictation disabled in private/password fields"))
+        if (settings.dictationBackend == DictationBackendType.WISPR_FLOW) {
+            when (wisprSessions.tryStart(clockMs())) {
+                WisprStartDecision.START -> handleWisprTrigger(settings)
+                WisprStartDecision.ALREADY_ACTIVE -> emitState(
+                    DictationUiState.ExternalActive(
+                        backendLabel = "Wispr Flow",
+                        message = "Wispr Flow is already active — stop it in Wispr, then tap this banner to type",
+                    )
+                )
+                WisprStartDecision.DEBOUNCED -> emitState(
+                    DictationUiState.StatusBanner("Wispr Flow is starting…")
+                )
+            }
             return
         }
 
+        // Changing to an internal backend explicitly ends Cornerstone's external session state.
+        if (currentState is DictationUiState.ExternalActive) cancelAll()
         when (settings.dictationBackend) {
-            DictationBackendType.WISPR_FLOW -> handleWisprTrigger(settings)
+            DictationBackendType.WISPR_FLOW -> Unit // handled above
             DictationBackendType.ANDROID_SPEECH -> startAndroidSpeech()
             DictationBackendType.SYSTEM_VOICE_IME -> switchToSystemVoiceIme()
             DictationBackendType.PC_BRIDGE -> startPcBridgeRecording(settings)
         }
     }
 
+    /** Preserve external ownership across fields; stop only Cornerstone's internal engines. */
+    fun onFieldChanged() {
+        if (wisprSessions.isActive) {
+            emitState(
+                DictationUiState.ExternalActive(
+                    backendLabel = "Wispr Flow",
+                    message = "Wispr may still be active — stop it in Wispr, then tap this banner to type",
+                )
+            )
+        } else {
+            cancelAll()
+        }
+    }
+
+    /** Start an explicit user-selected fallback without silently recording audio. */
+    fun startFallback(
+        backend: DictationBackendType,
+        settings: KeyboardSettings,
+        isPrivateField: Boolean,
+    ) {
+        cancelAll()
+        onDictationButtonPressed(settings.copy(dictationBackend = backend), isPrivateField)
+    }
+
     fun cancelAll() {
+        // There is no verified public Wispr stop API. This clears Cornerstone's ownership state;
+        // the external app remains responsible for stopping its own recording session.
+        wisprSessions.cancel()
+        activeInternalBackend = null
         pcRecordingActive = false
         pcRecordingJob?.cancel()
         pcRecordingJob = null
@@ -167,54 +241,64 @@ class DictationCoordinator(
     }
 
     fun clearBanner() {
-        if (currentState is DictationUiState.StatusBanner) {
-            emitState(DictationUiState.Idle)
+        when (currentState) {
+            is DictationUiState.StatusBanner -> emitState(DictationUiState.Idle)
+            is DictationUiState.ExternalActive -> {
+                // The user explicitly dismissed the ownership banner after stopping Wispr.
+                wisprSessions.cancel()
+                emitState(DictationUiState.Idle)
+            }
+            else -> Unit
         }
     }
 
     private fun handleWisprTrigger(settings: KeyboardSettings) {
-        when (val result = WisprFlowBridge.triggerInstant(context, settings.wisprCustomIntentAction)) {
-            is WisprTriggerResult.Triggered -> {
-                // Wispr Flow is now listening and owns text injection (single-writer rule).
-                emitState(DictationUiState.Idle)
-            }
-            WisprTriggerResult.NotInstalled -> {
-                emitState(
-                    DictationUiState.StatusBanner(
-                        message = "Wispr Flow not installed",
-                        actionLabel = "Dictation settings",
-                        actionKind = BannerAction.OPEN_DICTATION_SETTINGS,
-                    )
+        val result = wisprTrigger(
+            context,
+            settings.wisprCustomIntentAction,
+            settings.wisprLegacyBubbleTap,
+        )
+        when (result) {
+            is WisprTriggerResult.Triggered -> emitState(
+                DictationUiState.ExternalActive(
+                    backendLabel = "Wispr Flow",
+                    message = when {
+                        result.method == WisprFlowBridge.WISPR_BUBBLE_DEEP_LINK_METHOD ->
+                            "Go back, then tap the Flow Bubble; tap this banner to type"
+                        result.requiresUserCompletion ->
+                            "Wispr intent sent — finish there, then tap this banner to type"
+                        else -> "Wispr triggered — stop there, then tap this banner to type"
+                    },
                 )
-            }
-            WisprTriggerResult.BridgeNotEnabled -> {
-                emitState(
-                    DictationUiState.StatusBanner(
-                        message = "Turn on Cornerstone Wispr Link for instant trigger",
-                        actionLabel = "Enable",
-                        actionKind = BannerAction.OPEN_ACCESSIBILITY_SETTINGS,
-                    )
+            )
+            WisprTriggerResult.AppLaunched -> emitState(
+                DictationUiState.ExternalActive(
+                    backendLabel = "Wispr Flow",
+                    message = "Wispr opened — finish setup there, then tap this banner to type",
                 )
-            }
-            WisprTriggerResult.BubbleNotVisible -> {
-                emitState(
-                    DictationUiState.StatusBanner(
-                        message = "Wispr bubble not visible — open Wispr Flow",
-                        actionLabel = "Open Wispr",
-                        actionKind = BannerAction.OPEN_WISPR_APP,
-                    )
-                )
-            }
-            is WisprTriggerResult.Failed -> {
-                emitState(
-                    DictationUiState.StatusBanner(
-                        message = "Wispr trigger failed: ${result.reason}",
-                        actionLabel = "Settings",
-                        actionKind = BannerAction.OPEN_DICTATION_SETTINGS,
-                    )
-                )
-            }
+            )
+            WisprTriggerResult.NotInstalled -> wisprTriggerFailed("Wispr Flow not installed")
+            WisprTriggerResult.BridgeNotEnabled -> wisprTriggerFailed(
+                "Legacy Wispr Link is disconnected; enable it in Settings or use Android Voice",
+            )
+            WisprTriggerResult.BubbleNotVisible -> wisprTriggerFailed(
+                "Wispr bubble is not visible; open Wispr or use Android Voice",
+            )
+            is WisprTriggerResult.Failed -> wisprTriggerFailed(
+                "Wispr Flow could not start: ${result.reason}",
+            )
         }
+    }
+
+    private fun wisprTriggerFailed(message: String) {
+        wisprSessions.onTriggerFailed()
+        emitState(
+            DictationUiState.StatusBanner(
+                message = message,
+                actionLabel = "Use Android Voice",
+                actionKind = BannerAction.USE_ANDROID_VOICE,
+            )
+        )
     }
 
     private fun switchToSystemVoiceIme() {
@@ -223,10 +307,10 @@ class DictationCoordinator(
             emitState(DictationUiState.StatusBanner("System voice switcher unavailable"))
             return
         }
-        val voiceIme = imm.enabledInputMethodList.firstOrNull { info ->
+        val hasVoiceIme = imm.enabledInputMethodList.any { info ->
             (0 until info.subtypeCount).any { idx -> info.getSubtypeAt(idx).mode == "voice" }
         }
-        if (voiceIme == null) {
+        if (!hasVoiceIme) {
             emitState(DictationUiState.StatusBanner("No system voice keyboard enabled"))
             return
         }
@@ -250,6 +334,7 @@ class DictationCoordinator(
         }
 
         cancelAll()
+        activeInternalBackend = DictationBackendType.ANDROID_SPEECH
         val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
         speechRecognizer = recognizer
         recognizer.setRecognitionListener(object : RecognitionListener {
@@ -263,10 +348,18 @@ class DictationCoordinator(
                 emitState(DictationUiState.Processing("Voice"))
             }
             override fun onError(error: Int) {
-                emitState(DictationUiState.Idle)
+                activeInternalBackend = null
+                emitState(
+                    DictationUiState.StatusBanner(
+                        message = "Voice recognition stopped: ${speechErrorMessage(error)}",
+                        actionLabel = "Settings",
+                        actionKind = BannerAction.OPEN_DICTATION_SETTINGS,
+                    )
+                )
             }
             override fun onResults(results: Bundle?) {
                 val best = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+                activeInternalBackend = null
                 emitState(DictationUiState.Idle)
                 if (best.isNotBlank()) {
                     // Android Speech output is raw: spoken punctuation + synced replacements first
@@ -318,12 +411,16 @@ class DictationCoordinator(
             return
         }
 
+        cancelAll()
+        activeInternalBackend = DictationBackendType.PC_BRIDGE
         pcRecordingActive = true
         emitState(DictationUiState.Listening("PC Quality (tap mic to finish)"))
         pcRecordingJob = scope.launch(Dispatchers.IO) {
             val pcm = recordMono16kPcm()
+            pcRecordingActive = false
             if (pcm.isEmpty()) {
                 withContext(Dispatchers.Main) {
+                    activeInternalBackend = null
                     emitState(DictationUiState.StatusBanner("Could not capture audio"))
                 }
                 return@launch
@@ -334,6 +431,7 @@ class DictationCoordinator(
             val wav = encodeWav16kMono(pcm)
             val transcript = postWavToPcBridge(resolvedEndpoint, settings.pcDictationToken, wav)
             withContext(Dispatchers.Main) {
+                activeInternalBackend = null
                 emitState(DictationUiState.Idle)
                 if (!transcript.isNullOrBlank()) {
                     onVoiceIntent(VoiceCommandParser.parse(transcript))
@@ -345,18 +443,19 @@ class DictationCoordinator(
     }
 
     private fun stopActiveInternalDictation(settings: KeyboardSettings) {
-        when (settings.dictationBackend) {
+        when (activeInternalBackend ?: settings.dictationBackend) {
             DictationBackendType.ANDROID_SPEECH -> {
                 try {
                     speechRecognizer?.stopListening()
                 } catch (_: Throwable) {
+                    activeInternalBackend = null
                     emitState(DictationUiState.Idle)
                 }
             }
             DictationBackendType.PC_BRIDGE -> {
                 pcRecordingActive = false
             }
-            else -> emitState(DictationUiState.Idle)
+            else -> cancelAll()
         }
     }
 
@@ -431,6 +530,19 @@ class DictationCoordinator(
 
     companion object {
         private const val TAG = "DictationCoordinator"
+
+        fun speechErrorMessage(error: Int): String = when (error) {
+            SpeechRecognizer.ERROR_AUDIO -> "audio error"
+            SpeechRecognizer.ERROR_CLIENT -> "client error"
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "microphone permission denied"
+            SpeechRecognizer.ERROR_NETWORK -> "network error"
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "network timeout"
+            SpeechRecognizer.ERROR_NO_MATCH -> "no speech matched"
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "recognizer is busy"
+            SpeechRecognizer.ERROR_SERVER -> "recognition service error"
+            SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "no speech heard"
+            else -> "error $error"
+        }
 
         fun encodeWav16kMono(pcm16Le: ByteArray): ByteArray {
             val totalDataLen = pcm16Le.size + 36

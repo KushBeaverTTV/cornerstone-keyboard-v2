@@ -39,3 +39,14 @@ SOFTWARE.
 Licensed under the Apache License, Version 2.0 (the "License"); you may not use
 the wordlist files except in compliance with the License. You may obtain a copy
 of the License at http://www.apache.org/licenses/LICENSE-2.0.
+
+---
+
+## Neural Swipe Models (`app/src/main/assets/swipe/`)
+
+Powered by **FUTO Swipe** (`honorable_sturgeon`, `magic_macaw`, and `chosen_planarian` model weights
+from `futo-org/futo-swipe`), licensed under the **FUTO Model Weights License 1.0**
+(full text bundled in `app/src/main/assets/swipe/FUTO_MODEL_LICENSE.md`).
+All inference, preprocessing, trie beam search, and scoring code in Cornerstone Keyboard is
+written clean-room in Kotlin and runs on **ExecuTorch Android** (`org.pytorch:executorch-android`,
+BSD 3-Clause License).

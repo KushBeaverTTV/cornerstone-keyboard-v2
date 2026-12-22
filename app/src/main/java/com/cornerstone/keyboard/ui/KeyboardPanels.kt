@@ -192,7 +192,7 @@ fun InternalInputBanner(
  * Top action bar with:
  *  - Left: More Tools button + Agent Sparkle key (tap = Agent Hub, long-press = quick switch)
  *  - Center: Inline Autofill (API 30+) / Dictation banner / Undo Delete / AI Fix / Quick Paste / Suggestions / Custom Tools
- *  - Right: Pinned Dictation button (tap = instant Wispr Flow; long-press = switch dictation engine!)
+ *  - Right: Pinned Dictation button (tap = Wispr Flow; long-press = switch dictation engine!)
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -208,6 +208,7 @@ fun ActionBarStrip(
     aiFixBusy: Boolean,
     dictationState: DictationUiState,
     isPrivateField: Boolean,
+    swipePreviewWord: String? = null,
     onTogglePanel: (ActivePanel) -> Unit,
     onLongPressAgent: () -> Unit,
     onSuggestionClick: (SuggestionItem) -> Unit,
@@ -275,7 +276,22 @@ fun ActionBarStrip(
                 .fillMaxHeight(),
             contentAlignment = Alignment.Center,
         ) {
-            when (dictationState) {
+            if (!swipePreviewWord.isNullOrBlank()) {
+                Surface(
+                    color = palette.popupSurface,
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Text(
+                        text = swipePreviewWord,
+                        color = palette.popupText,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 5.dp),
+                    )
+                }
+            } else when (dictationState) {
                 is DictationUiState.Listening -> {
                     Row(
                         modifier = Modifier
@@ -298,11 +314,36 @@ fun ActionBarStrip(
                 }
                 is DictationUiState.Processing -> {
                     Text(
-                        text = "Polishing (${dictationState.backendLabel})…",
+                        text = "Processing (${dictationState.backendLabel})…",
                         color = palette.keyHintText,
                         fontSize = 13.sp,
                         maxLines = 1,
                     )
+                }
+                is DictationUiState.ExternalActive -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.chipSurface)
+                            .clickable(onClick = onDismissBanner)
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            Modifier
+                                .size(7.dp)
+                                .background(palette.actionKeySurface, CircleShape),
+                        )
+                        Spacer(Modifier.width(7.dp))
+                        Text(
+                            text = dictationState.message,
+                            color = palette.chipText,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
                 is DictationUiState.StatusBanner -> {
                     Row(
