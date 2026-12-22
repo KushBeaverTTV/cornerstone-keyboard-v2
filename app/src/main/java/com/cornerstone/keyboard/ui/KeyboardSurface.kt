@@ -556,8 +556,9 @@ private fun KeyGridSurface(
                 .pointerInput(boardWidthPx, boardHeightPx) {
                     val pointers = mutableMapOf<PointerId, ActivePointer>()
 
-                    fun syncPressedVisuals() {
-                        val now = System.nanoTime()
+                    // Touch time and frame time share one clock, so animations start from the touch itself.
+                    fun syncPressedVisuals(uptimeMs: Long) {
+                        val now = uptimeMs * 1_000_000L
                         val held = pointers.values.mapTo(HashSet(4)) { it.key.spec.id }
                         for (id in pressedNow) if (id !in held) motion.release(id, now)
                         for (track in pointers.values) {
@@ -645,7 +646,7 @@ private fun KeyGridSurface(
                                     pointers.clear()
                                     ribbon.clear()
                                     activePopupKey = null
-                                    syncPressedVisuals()
+                                    syncPressedVisuals(event.changes.first().uptimeMillis)
                                 }
                                 continue
                             }
@@ -746,7 +747,7 @@ private fun KeyGridSurface(
                                             }
                                         }
                                     }
-                                    syncPressedVisuals()
+                                    syncPressedVisuals(change.uptimeMillis)
                                 } else if (change.changedToUpIgnoreConsumed()) {
                                     change.consume()
                                     val track = pointers.remove(id)
@@ -832,7 +833,7 @@ private fun KeyGridSurface(
                                             }
                                         }
                                     }
-                                    syncPressedVisuals()
+                                    syncPressedVisuals(change.uptimeMillis)
                                 } else if (change.pressed) {
                                     val track = pointers[id] ?: continue
                                     val dxTotal = pos.x - track.downPos.x
@@ -938,7 +939,7 @@ private fun KeyGridSurface(
                                                     ) {
                                                         track.timerJob?.cancel()
                                                         track.key = movedKey
-                                                        syncPressedVisuals()
+                                                        syncPressedVisuals(change.uptimeMillis)
                                                     }
                                                 }
                                             }
@@ -1013,7 +1014,7 @@ private fun KeyGridSurface(
                                         if (canceled.mode == PointerMode.POPUP) {
                                             activePopupKey = null
                                         }
-                                        syncPressedVisuals()
+                                        syncPressedVisuals(change.uptimeMillis)
                                     }
                                 }
                             }
@@ -1155,10 +1156,10 @@ private fun KeyGridSurface(
                     val rect = pk.rect
                     val glow = motion.glow(id)
                     if (glow > 0.01f) {
-                        for (ring in 3 downTo 1) {
-                            val grow = ring * 1.6.dp.toPx()
+                        for (ring in 5 downTo 1) {
+                            val grow = ring * 1.5.dp.toPx()
                             drawRoundRect(
-                                color = palette.swipeTrail.copy(alpha = (glow * 0.34f).coerceAtMost(1f)),
+                                color = palette.swipeTrail.copy(alpha = glow * (0.10f + 0.09f * (5 - ring))),
                                 topLeft = Offset(rect.left - grow, rect.top - grow),
                                 size = Size(rect.width + grow * 2f, rect.height + grow * 2f),
                                 cornerRadius = CornerRadius(cornerRadiusPx + grow, cornerRadiusPx + grow),
@@ -1254,27 +1255,40 @@ private fun KeyGridSurface(
 // ============================================================================
 
 private const val TRAIL_WIDTH_DP = 11f
-private const val GLOW_BASE = 0.28f
-private const val GLOW_HEAT = 0.72f
+private const val GLOW_BASE = 0.30f
+private const val GLOW_HEAT = 0.70f
+private val RIBBON_HALO = floatArrayOf(3.4f, 2.8f, 2.3f, 1.8f, 1.4f)
 
-/** One filled ribbon plus a soft halo and a bright fingertip. */
-private fun DrawScope.drawSwipeRibbon(ribbon: SwipeRibbon, path: Path, color: Color) {
+/** Outline widened around its own centre line by [k], so the halo tapers exactly like the ribbon. */
+private fun ribbonPath(ribbon: SwipeRibbon, path: Path, k: Float) {
     val pts = ribbon.outline
+    val total = ribbon.outlineSize
     path.rewind()
-    path.moveTo(pts[0], pts[1])
-    var i = 2
-    while (i < ribbon.outlineSize) {
-        path.lineTo(pts[i], pts[i + 1])
+    var i = 0
+    while (i < total) {
+        val opposite = total - 2 - i
+        val cx = (pts[i] + pts[opposite]) * 0.5f
+        val cy = (pts[i + 1] + pts[opposite + 1]) * 0.5f
+        val x = cx + (pts[i] - cx) * k
+        val y = cy + (pts[i + 1] - cy) * k
+        if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
         i += 2
     }
     path.close()
+}
+
+/** One filled ribbon plus a soft halo and a bright fingertip. */
+private fun DrawScope.drawSwipeRibbon(ribbon: SwipeRibbon, path: Path, color: Color) {
+    for (k in RIBBON_HALO) {
+        ribbonPath(ribbon, path, k)
+        drawPath(path, color.copy(alpha = 0.09f))
+    }
+    ribbonPath(ribbon, path, 1f)
+    drawPath(path, color.copy(alpha = 0.9f))
     val strength = ribbon.strength
-    drawPath(path, color.copy(alpha = 0.10f), style = Stroke(width = 14.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
-    drawPath(path, color.copy(alpha = 0.16f), style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
-    drawPath(path, color.copy(alpha = 0.88f))
     val tip = Offset(ribbon.headX, ribbon.headY)
     val r = TRAIL_WIDTH_DP.dp.toPx() * 0.5f * strength
-    drawCircle(color.copy(alpha = 0.26f * strength), radius = r * 2.6f, center = tip)
+    for (k in RIBBON_HALO) drawCircle(color.copy(alpha = 0.09f), radius = r * k, center = tip)
     drawCircle(color, radius = r * 1.15f, center = tip)
     drawCircle(Color.White.copy(alpha = 0.75f * strength), radius = r * 0.5f, center = tip)
 }

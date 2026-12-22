@@ -17,4 +17,13 @@ Clean-room Android keyboard built from scratch in Kotlin + Jetpack Compose with 
 ./install-to-phone.sh
 ```
 
-That syncs your live PC Agent Hub & Dictation tokens into gitignored `local.properties`, runs all unit tests, builds `app/build/outputs/apk/debug/app-debug.apk`, installs over ADB, and sets up USB `adb reverse` for ports `8899` and `8787`.
+That syncs your live PC Agent Hub & Dictation tokens into gitignored `local.properties`, runs all unit tests, builds the optimised `app/build/outputs/apk/release/app-release.apk` (same signing key, so it updates in place and keeps settings), installs over ADB, and sets up USB `adb reverse` for ports `8899` and `8787`.
+
+## Feel, and how it stays smooth
+
+- **Never read the editor per letter.** Each `InputConnection` read blocks on the app being typed in. `SuggestionAnchor` avoids reads while a word is being composed; `TextBeforeCache` shares one read per key press. Swipe commits still use full `EditorSnapshot` checks.
+- **Two drawing layers.** Keys at rest are recorded once; only moving keys, bubbles and the swipe ribbon redraw (`KeyMotion`, `TypingMomentum`, `SwipeRibbon`). A key press must recompose nothing, and `KeyboardSurfaceRenderTest` fails if it does.
+- **Pictures without a phone:** that test draws the real keyboard into `app/build/keyboard-shots/`.
+- **Key sounds** are synthesized by `tools/build_key_sounds.py`.
+- **PC clipboard:** `GET/POST /clip` on the hub, token required, only ever called from a tap. Text a password manager marks secret is refused. Hub tests: `python3 hub-bridge/tests/test_hub.py`.
+- The optimised build is not debuggable, so `run-as` cannot read its files. Install the debug build over it when that is needed; settings carry over both ways.
