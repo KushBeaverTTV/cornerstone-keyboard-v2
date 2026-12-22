@@ -97,6 +97,7 @@ import com.cornerstone.keyboard.ui.MoreToolsPanel
 import com.cornerstone.keyboard.ui.ResizeAndModePanel
 import com.cornerstone.keyboard.ui.TextEditPanel
 import com.cornerstone.keyboard.ui.TextExpansionsPanel
+import com.cornerstone.keyboard.ui.PanelGlide
 import com.cornerstone.keyboard.ui.ThemeQuickPickerPanel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -153,7 +154,7 @@ class CornerstoneImeService :
     private var inputSnapshot by mutableStateOf(InputSnapshot())
     private var activePanel by mutableStateOf(ActivePanel.KEYBOARD)
     private var suggestions by mutableStateOf<List<SuggestionItem>>(emptyList())
-    private var suggestionsEditorSnapshot: EditorSnapshot? = null
+    private var suggestionsAnchor: SuggestionAnchor? = null
     private var suggestionsExternalGeneration: Long = -1L
     private var suggestionsFieldGeneration: Long = -1L
     private var suggestionsPrivate: Boolean = true
@@ -169,6 +170,11 @@ class CornerstoneImeService :
     private var internalReturnPanel by mutableStateOf(ActivePanel.KEYBOARD)
     private var emojiSearchQuery by mutableStateOf("")
     private var gifSearchQuery by mutableStateOf("")
+
+    // PC link: live dot, and the last result of a copy/paste between phone and PC
+    private var pcOnline by mutableStateOf(false)
+    private var pcClipStatus by mutableStateOf<String?>(null)
+    private var lastPcCheckMs = 0L
 
     // Voice-to-Agent target when "Ask by voice" is tapped inside Agent Hub
     private var pendingVoiceAgentId: String? = null
@@ -220,6 +226,12 @@ class CornerstoneImeService :
         val state: SwipeCommitState,
         val captureVerified: Boolean,
     )
+
+    /** One stable instance: a new lambda per letter used to rebuild the whole key grid. */
+    private val smartKeyBoost: (Char) -> Boolean = { candidate ->
+        val word = inputSnapshot.composingWord
+        word.isEmpty() || internalInputRequest != null || predictionEngine.isValidPrefix(word + candidate)
+    }
 
     private fun isExternalWriteBlocked(): Boolean =
         ::dictationCoordinator.isInitialized && dictationCoordinator.isExternalActive()
@@ -422,7 +434,7 @@ class CornerstoneImeService :
         val stable = SwipeCommitPolicy.canCommitFallback(context.state, post)
         if (stable) {
             suggestions = candidates.map { SuggestionItem(it) }
-            suggestionsEditorSnapshot = write.postWriteSnapshot
+            suggestionsAnchor = SuggestionAnchor.afterSwipe(best)
             suggestionsExternalGeneration = post.externalGeneration
             suggestionsFieldGeneration = post.fieldGeneration
             suggestionsPrivate = post.isPrivate || post.incognito
@@ -510,6 +522,7 @@ class CornerstoneImeService :
                     updated.wordBlacklistJson != previous.wordBlacklistJson
                 val lmChanged = updated.onDeviceLmEnabled != previous.onDeviceLmEnabled
                 settings = updated
+                haptics.prepare(updated)
                 if (privacyChanged) {
                     syncControllerPrivacy()
                 }
@@ -654,6 +667,7 @@ class CornerstoneImeService :
                                 dictationState = dictationState,
                                 isPrivateField = snap.isPrivateField,
                                 swipePreviewWord = swipePreviewWord,
+                                pcOnline = pcOnline,
                                 onTogglePanel = { target ->
                                     haptics.onKeyPress(activeSettings, strong = false)
                                     activePanel = target
@@ -663,10 +677,11 @@ class CornerstoneImeService :
                                     syncControllerPrivacy()
                                     if (dictationCoordinator.isExternalActive()) return@ActionBarStrip
                                     if (!suggestionsOwnerMatches(
-                                            suggestionsEditorSnapshot,
+                                            suggestionsAnchor,
                                             suggestionsExternalGeneration,
                                             suggestionsFieldGeneration,
                                             suggestionsPrivate,
+                                            beforeWrite = true,
                                         )
                                     ) {
                                         invalidateSuggestionWork()
@@ -674,13 +689,6 @@ class CornerstoneImeService :
                                         return@ActionBarStrip
                                     }
                                     haptics.onKeyPress(activeSettings, strong = false)
-                                    if (!suggestionsOwnerMatches(
-                                            suggestionsEditorSnapshot,
-                                            suggestionsExternalGeneration,
-                                            suggestionsFieldGeneration,
-                                            suggestionsPrivate,
-                                        )
-                                    ) return@ActionBarStrip
                                     typingStats.recordSuggestionPick()
                                     scheduleStatsSave()
                                     invalidateInputWork()
@@ -934,15 +942,8 @@ class CornerstoneImeService :
                                         }
                                     }
                                 },
-                                swipePreviewWord = swipePreviewWord,
                                 onKeyGeometryChanged = { geom -> keyGeometry = geom },
-                                smartKeyHitBoostCheck = if (snap.composingWord.isNotEmpty() && activeInternal == null) {
-                                    { candidateChar ->
-                                        predictionEngine.isValidPrefix(snap.composingWord + candidateChar)
-                                    }
-                                } else {
-                                    null
-                                },
+                                smartKeyHitBoostCheck = smartKeyBoost,
                                 onFloatingDrag = { dxFrac, dLiftDp ->
                                     val nextX = (activeSettings.floatingOffsetXFraction + dxFrac).coerceIn(0f, 1f)
                                     val nextY = (activeSettings.floatingBottomLiftDp + dLiftDp).coerceIn(0f, 180f)
@@ -959,10 +960,11 @@ class CornerstoneImeService :
                                     serviceScope.launch { prefsStore.set(PrefKeys.KEYBOARD_MODE, newMode.key) }
                                 },
                                 onKeyTouchDownHaptic = { strong -> haptics.onKeyPress(activeSettings, strong) },
+                                onKeyTouchDownSound = { role -> haptics.onKeySound(activeSettings, role) },
                                 onGestureTickHaptic = { haptics.onGestureTick(activeSettings) },
                             )
                         } else {
-                            when (activePanel) {
+                            PanelGlide(activePanel) { when (activePanel) {
                                 ActivePanel.MORE_TOOLS -> MoreToolsPanel(
                                     palette = activePalette,
                                     incognitoOn = activeSettings.incognitoMode,
@@ -1100,6 +1102,9 @@ class CornerstoneImeService :
                                         inputBridge.commitText(text, 1)
                                         activePanel = ActivePanel.KEYBOARD
                                     },
+                                    pcStatus = pcClipStatus,
+                                    onPasteFromPc = if (pcPaired && !snap.isSensitiveField) { { pasteFromPc() } } else null,
+                                    onSendToPc = if (pcPaired) { { text -> sendToPc(text) } } else null,
                                 )
 
                                 ActivePanel.TEXT_EDIT -> TextEditPanel(
@@ -1197,7 +1202,7 @@ class CornerstoneImeService :
                                 )
 
                                 ActivePanel.KEYBOARD -> Unit
-                            }
+                            } }
                         }
                     }
                 }
@@ -1235,7 +1240,9 @@ class CornerstoneImeService :
         key: KeySpec,
         tapMeta: KeyTapMeta? = null,
         fromSwipeFallback: Boolean = false,
-    ) {
+    ) = inputBridge.keyPress { applyKeyPress(key, tapMeta, fromSwipeFallback) }
+
+    private fun applyKeyPress(key: KeySpec, tapMeta: KeyTapMeta?, fromSwipeFallback: Boolean) {
         syncControllerPrivacy()
         // Real key input invalidates older swipes; a failed swipe's own fallback stays in the queue.
         if (!fromSwipeFallback) swipeGeneration++
@@ -1319,7 +1326,7 @@ class CornerstoneImeService :
                     else -> currentAutoCorrect
                 }
 
-                inputSnapshot = mutateController {
+                val applyKey = {
                     inputController.onKeyPressed(
                     key = key,
                     bridge = inputBridge,
@@ -1353,6 +1360,10 @@ class CornerstoneImeService :
                         scheduleStatsSave()
                     },
                     )
+                }
+                // Enter can hand focus to another field, so it must not hold a batch open.
+                inputSnapshot = mutateController {
+                    if (key.role == KeyRole.ENTER) applyKey() else inputBridge.batchEdit(applyKey)
                 }
                 if (inputSnapshot.composingWord.isEmpty()) {
                     composingTapPoints.clear()
@@ -1401,6 +1412,8 @@ class CornerstoneImeService :
         lastPrevPrevWord = extractSecondToLastWord(beforeStart)
         lastWordUserLocked = false
         refreshSuggestions()
+        pcClipStatus = null
+        checkPcConnection()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
@@ -1471,6 +1484,7 @@ class CornerstoneImeService :
 
     override fun onDestroy() {
         if (::neuralSwipeEngine.isInitialized) neuralSwipeEngine.close()
+        haptics.close()
         themeWatcher.stop()
         clipboardStore.stop()
         dictationCoordinator.cancelAll()
@@ -1568,10 +1582,11 @@ class CornerstoneImeService :
     }
 
     private fun suggestionsOwnerMatches(
-        expectedSnapshot: EditorSnapshot?,
+        expectedAnchor: SuggestionAnchor?,
         expectedGeneration: Long,
         expectedFieldGeneration: Long,
         expectedPrivate: Boolean,
+        beforeWrite: Boolean = false,
     ): Boolean {
         if (expectedPrivate || inputSnapshot.isPrivateField || settings.incognitoMode ||
             expectedFieldGeneration != inputGeneration || isExternalWriteBlocked() ||
@@ -1580,22 +1595,20 @@ class CornerstoneImeService :
             return false
         }
         if (internalInputRequest != null) return true
-        val expected = expectedSnapshot ?: return false
-        if (!expected.isUsableForTyping) return false
-        val current = inputBridge.captureEditorSnapshot() ?: return false
-        if (!current.isUsableForTyping) return false
-        if (expected.isComplete && current.isComplete) return current == expected
-        return expected.isContextVerified && current.isContextVerified &&
-            expected.selectionStart == current.selectionStart &&
-            expected.selectionEnd == current.selectionEnd &&
-            expected.textBefore == current.textBefore &&
-            expected.textAfter == current.textAfter
+        val anchor = expectedAnchor ?: return false
+        if (currentInputConnection == null) return false
+        val composing = inputSnapshot.composingWord
+        return if (beforeWrite) {
+            anchor.canApply(composing, !inputBridge.getSelectedText().isNullOrEmpty(), inputBridge::getTextBeforeCursor)
+        } else {
+            anchor.stillFresh(composing, inputBridge::getTextBeforeCursor)
+        }
     }
 
     private fun validateSuggestionsFreshness() {
         if (suggestions.isEmpty() && currentAutoCorrect == null && suggestJob?.isActive != true) return
         if (!suggestionsOwnerMatches(
-                suggestionsEditorSnapshot,
+                suggestionsAnchor,
                 suggestionsExternalGeneration,
                 suggestionsFieldGeneration,
                 suggestionsPrivate,
@@ -1607,7 +1620,7 @@ class CornerstoneImeService :
 
     /** Clear suggestion work without invalidating the next gesture in an ordered swipe chain. */
     private fun invalidateSuggestionWork() {
-        suggestionsEditorSnapshot = null
+        suggestionsAnchor = null
         suggestionsExternalGeneration = -1L
         suggestionsFieldGeneration = -1L
         suggestionsPrivate = true
@@ -1624,7 +1637,7 @@ class CornerstoneImeService :
     /** Fast synchronous fallback used only when a commit key arrives ahead of async suggest. */
     private fun computeSuggestionsSync(composing: String): String? {
         if (!settings.showSuggestions || inputSnapshot.isPrivateField || composing.isEmpty()) {
-            suggestionsEditorSnapshot = null
+            suggestionsAnchor = null
             suggestionsExternalGeneration = -1L
             suggestionsFieldGeneration = -1L
             suggestionsPrivate = true
@@ -1638,15 +1651,19 @@ class CornerstoneImeService :
         val gen = ++suggestGen
         val fieldGeneration = inputGeneration
         suggestJob?.cancel()
-        val ownerSnapshot = if (internalInputRequest == null) inputBridge.captureEditorSnapshot() else null
+        val ownerAnchor = if (internalInputRequest == null) {
+            SuggestionAnchor.capture(composing, inputBridge::getTextBeforeCursor)
+        } else {
+            null
+        }
         val ownerGeneration = dictationCoordinator.externalGeneration
         val ownerPrivate = inputSnapshot.isPrivateField || settings.incognitoMode
-        suggestionsEditorSnapshot = ownerSnapshot
+        suggestionsAnchor = ownerAnchor
         suggestionsExternalGeneration = ownerGeneration
         suggestionsFieldGeneration = fieldGeneration
         suggestionsPrivate = ownerPrivate
         if (internalInputRequest == null &&
-            (ownerSnapshot == null || !ownerSnapshot.isUsableForTyping || isExternalWriteBlocked())
+            (currentInputConnection == null || isExternalWriteBlocked())
         ) {
             suggestions = emptyList()
             currentAutoCorrect = null
@@ -1663,9 +1680,7 @@ class CornerstoneImeService :
             keyGeometry = keyGeometry,
         )
         typingStats.recordSuggestLatency(System.nanoTime() - started)
-        if (gen != suggestGen || fieldGeneration != inputGeneration ||
-            !suggestionsOwnerMatches(ownerSnapshot, ownerGeneration, fieldGeneration, ownerPrivate)
-        ) return null
+        if (gen != suggestGen || fieldGeneration != inputGeneration) return null
         val (items, autoCorrect) = applyLmOverlay(composing, result.items, result.autoCorrectWord)
         suggestions = items
         currentAutoCorrect = autoCorrect
@@ -1702,7 +1717,7 @@ class CornerstoneImeService :
         if (lmResultKey != null && lmResultKey != requestKey) clearLmResult()
 
         if (!settings.showSuggestions || inputSnapshot.isPrivateField) {
-            suggestionsEditorSnapshot = null
+            suggestionsAnchor = null
             suggestionsExternalGeneration = -1L
             suggestionsFieldGeneration = -1L
             suggestionsPrivate = true
@@ -1718,15 +1733,19 @@ class CornerstoneImeService :
         val autoCorrectEnabled = settings.autoCorrect
         val tapSnapshot = if (composingTapPoints.size == composing.length) composingTapPoints.toList() else emptyList()
         val geomSnapshot = keyGeometry
-        val ownerSnapshot = if (internalInputRequest == null) inputBridge.captureEditorSnapshot() else null
+        val ownerAnchor = if (internalInputRequest == null) {
+            SuggestionAnchor.capture(composing, inputBridge::getTextBeforeCursor)
+        } else {
+            null
+        }
         val ownerGeneration = dictationCoordinator.externalGeneration
         val ownerPrivate = inputSnapshot.isPrivateField || settings.incognitoMode
-        suggestionsEditorSnapshot = ownerSnapshot
+        suggestionsAnchor = ownerAnchor
         suggestionsExternalGeneration = ownerGeneration
         suggestionsFieldGeneration = fieldGeneration
         suggestionsPrivate = ownerPrivate
         if (internalInputRequest == null &&
-            (ownerSnapshot == null || !ownerSnapshot.isUsableForTyping || isExternalWriteBlocked())
+            (currentInputConnection == null || isExternalWriteBlocked())
         ) {
             lmGeneration++
             lmJob?.cancel()
@@ -1752,7 +1771,7 @@ class CornerstoneImeService :
             withContext(Dispatchers.Main.immediate) {
                 if (gen != suggestGen || fieldGeneration != inputGeneration ||
                     inputSnapshot.composingWord != composing || lastPreviousWord != prevWord ||
-                    !suggestionsOwnerMatches(ownerSnapshot, ownerGeneration, fieldGeneration, ownerPrivate)
+                    !suggestionsOwnerMatches(ownerAnchor, ownerGeneration, fieldGeneration, ownerPrivate)
                 ) return@withContext
                 val (items, autoCorrect) = applyLmOverlay(composing, result.items, result.autoCorrectWord)
                 suggestions = items
@@ -2105,6 +2124,59 @@ class CornerstoneImeService :
                 inputSnapshot.isPrivateField,
             )
             BannerAction.NONE -> Unit
+        }
+    }
+
+    private val pcPaired: Boolean
+        get() = settings.agentHubToken.isNotBlank() &&
+            (settings.agentHubEndpoint.isNotBlank() || settings.agentHubHosts.isNotEmpty())
+
+    /** Refresh the "PC connected" dot at most once a minute, when the keyboard opens. */
+    private fun checkPcConnection() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!pcPaired || (lastPcCheckMs != 0L && now - lastPcCheckMs < 60_000L)) return
+        lastPcCheckMs = now
+        val current = settings
+        serviceScope.launch {
+            pcOnline = withContext(Dispatchers.IO) {
+                AgentHubClient.isHubReachable(current.agentHubHosts, current.agentHubEndpoint)
+            }
+        }
+    }
+
+    private fun pasteFromPc() {
+        val current = settings
+        val owner = currentEditorWriteOwner()
+        haptics.onKeyPress(current)
+        pcClipStatus = "Getting it from your PC\u2026"
+        serviceScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                AgentHubClient.fetchPcClipboard(current.agentHubEndpoint, current.agentHubToken, current.agentHubHosts)
+            }
+            pcOnline = res is AgentCallResult.Success || res is AgentCallResult.HttpError
+            pcClipStatus = when {
+                res is AgentCallResult.HttpError && res.code == 404 -> "Nothing to paste: copy some text on the PC first."
+                res !is AgentCallResult.Success -> "Couldn't reach your PC."
+                !canWriteAsync(owner) -> "You moved to another field, so nothing was pasted."
+                else -> {
+                    inputBridge.commitText(res.answer, 1)
+                    activePanel = ActivePanel.KEYBOARD
+                    null
+                }
+            }
+        }
+    }
+
+    private fun sendToPc(text: String) {
+        val current = settings
+        haptics.onKeyPress(current)
+        pcClipStatus = "Sending\u2026"
+        serviceScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                AgentHubClient.sendToPcClipboard(text, current.agentHubEndpoint, current.agentHubToken, current.agentHubHosts)
+            }
+            pcOnline = res is AgentCallResult.Success || res is AgentCallResult.HttpError
+            pcClipStatus = if (res is AgentCallResult.Success) "Sent. Paste it on your PC." else "Couldn't reach your PC."
         }
     }
 

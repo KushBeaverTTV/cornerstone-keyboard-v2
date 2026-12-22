@@ -21,10 +21,38 @@ class AndroidInputBridge(
     private val ic: InputConnection?
         get() = connectionProvider()
 
-    private fun canWrite(): Boolean = !writeBlocked()
+    private val beforeCache = TextBeforeCache { chars ->
+        ic?.getTextBeforeCursor(chars, 0)?.toString().orEmpty()
+    }
 
-    override fun getTextBeforeCursor(maxChars: Int): String =
-        ic?.getTextBeforeCursor(maxChars, 0)?.toString().orEmpty()
+    /** Every write goes through here, so a write can never leave stale text in the cache. */
+    private fun canWrite(): Boolean {
+        beforeCache.invalidate()
+        return !writeBlocked()
+    }
+
+    /** Share editor reads for one key press; see [TextBeforeCache]. */
+    fun <T> keyPress(block: () -> T): T {
+        beforeCache.begin()
+        return try {
+            block()
+        } finally {
+            beforeCache.end()
+        }
+    }
+
+    /** Group edits so the app redraws once, instead of flashing between a delete and its insert. */
+    fun <T> batchEdit(block: () -> T): T {
+        val conn = ic
+        conn?.beginBatchEdit()
+        return try {
+            block()
+        } finally {
+            conn?.endBatchEdit()
+        }
+    }
+
+    override fun getTextBeforeCursor(maxChars: Int): String = beforeCache.read(maxChars)
 
     override fun getTextAfterCursor(maxChars: Int): String =
         ic?.getTextAfterCursor(maxChars, 0)?.toString().orEmpty()
@@ -175,6 +203,7 @@ class AndroidInputBridge(
     }
 
     override fun performCopy() {
+        beforeCache.invalidate()
         ic?.performContextMenuAction(android.R.id.copy)
     }
 

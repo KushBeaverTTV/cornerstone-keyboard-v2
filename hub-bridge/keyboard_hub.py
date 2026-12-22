@@ -15,6 +15,8 @@ HTTP Contract:
   GET  /pairing       -> (Bearer) {"hosts": [...], "pc_dictation_hosts": [...]}
   POST /agentkey      -> (Bearer) {"text": str, "agent": str} -> {"answer": str}
   POST /fix           -> (Bearer) {"text": str} -> {"answer": str}
+  GET  /clip          -> (Bearer) {"answer": str}   text on the PC clipboard
+  POST /clip          -> (Bearer) {"text": str}     put text on the PC clipboard
 
 Secrets stay in ~/.config/cornerstone-keyboard-hub/config.json (mode 0600) and are
 never logged or committed.
@@ -327,6 +329,35 @@ def dispatch_agent(agent_id: str, text: str) -> str:
     return run_hermes_kaori(text)
 
 
+CLIP_MAX_BYTES = 100_000
+
+
+def read_clipboard() -> str | None:
+    """Text on the PC clipboard, or None. Never returns what a password manager marked secret."""
+    types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=3)
+    offered = types.stdout.split()
+    if types.returncode != 0 or "x-kde-passwordManagerHint" in offered:
+        return None
+    if not any(t.startswith("text/") or t in ("UTF8_STRING", "STRING", "TEXT") for t in offered):
+        return None
+    out = subprocess.run(["wl-paste", "--no-newline", "--type", "text"], capture_output=True, timeout=3)
+    if out.returncode != 0 or not out.stdout or len(out.stdout) > CLIP_MAX_BYTES:
+        return None
+    return out.stdout.decode("utf-8", errors="replace")
+
+
+def write_clipboard(text: str) -> bool:
+    # wl-copy keeps a child alive to serve the clipboard, so its output must not be a pipe.
+    done = subprocess.run(
+        ["wl-copy", "--type", "text/plain;charset=utf-8"],
+        input=text.encode("utf-8"),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=3,
+    )
+    return done.returncode == 0
+
+
 class HubState:
     def __init__(self, token: str, port: int, hosts: list[str]):
         self.token = token
@@ -389,6 +420,21 @@ def make_handler(state: HubState):
                     "pc_dictation_hosts": pc_dict_hosts,
                 })
                 return
+            if path == "/clip":
+                if not self._check_bearer():
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+                try:
+                    text = read_clipboard()
+                except (OSError, subprocess.SubprocessError) as e:
+                    log.warning("clipboard read failed: %s", type(e).__name__)
+                    self._send_json(502, {"error": "clipboard unavailable"})
+                    return
+                if not text or not text.strip():
+                    self._send_json(404, {"error": "no text on the clipboard"})
+                    return
+                self._send_json(200, {"answer": text})
+                return
             self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:
@@ -415,6 +461,19 @@ def make_handler(state: HubState):
                 except Exception as e:
                     log.warning("agentkey(%s) failed: %s", agent, e)
                     self._send_json(502, {"error": str(e)})
+                return
+
+            if path == "/clip":
+                text = str(body.get("text") or "")
+                if not text or len(text.encode("utf-8")) > CLIP_MAX_BYTES:
+                    self._send_json(400, {"error": "empty or too long"})
+                    return
+                try:
+                    ok = write_clipboard(text)
+                except (OSError, subprocess.SubprocessError) as e:
+                    log.warning("clipboard write failed: %s", type(e).__name__)
+                    ok = False
+                self._send_json(200 if ok else 502, {"answer": "ok"} if ok else {"error": "clipboard unavailable"})
                 return
 
             if path == "/fix":
@@ -452,34 +511,40 @@ def main() -> None:
     port = args.port or int(cfg.get("port", 8899))
     token = str(cfg["token"])
 
-    bind_addrs: list[str] = []
-    if args.bind:
-        bind_addrs.append(args.bind)
-    else:
-        ts_ip = detect_tailscale_ip()
-        if ts_ip:
-            bind_addrs.append(ts_ip)
-        bind_addrs.append("127.0.0.1")
-
-    hosts = [f"http://{ip}:{port}/agentkey" for ip in bind_addrs]
-    state = HubState(token=token, port=port, hosts=hosts)
+    state = HubState(token=token, port=port, hosts=[])
     handler_cls = make_handler(state)
+    servers: dict[str, ThreadingHTTPServer] = {}
 
-    servers: list[ThreadingHTTPServer] = []
-    threads: list[threading.Thread] = []
-    for addr in bind_addrs:
-        srv = ThreadingHTTPServer((addr, port), handler_cls)
-        servers.append(srv)
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        threads.append(t)
+    def listen_on(addr: str) -> bool:
+        if addr in servers:
+            return True
+        try:
+            srv = ThreadingHTTPServer((addr, port), handler_cls)
+        except OSError as e:
+            log.warning("Cannot listen on %s:%d yet: %s", addr, port, e)
+            return False
+        servers[addr] = srv
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        # Tailscale first: it is the address that works without the cable.
+        state.hosts = [f"http://{ip}:{port}/agentkey" for ip in sorted(servers, key=lambda ip: ip == "127.0.0.1")]
         log.info("Listening on http://%s:%d", addr, port)
+        return True
 
+    if not listen_on(args.bind or "127.0.0.1"):
+        raise SystemExit(f"port {port} is taken")
+
+    # At login this starts before Tailscale has an address. Looking only once meant the phone could
+    # reach the PC over USB but never over the air, until someone restarted the service by hand.
+    delay = 3
     try:
         while True:
-            time.sleep(3600)
+            if not args.bind:
+                ts_ip = detect_tailscale_ip()
+                if ts_ip and listen_on(ts_ip):
+                    delay = 60
+            time.sleep(delay)
     except KeyboardInterrupt:
-        for srv in servers:
+        for srv in servers.values():
             srv.shutdown()
 
 

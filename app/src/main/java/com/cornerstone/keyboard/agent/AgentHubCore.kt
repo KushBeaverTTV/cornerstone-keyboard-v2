@@ -320,6 +320,39 @@ object AgentHubClient {
         }
     }
 
+    /** True when the PC hub answers right now. */
+    fun isHubReachable(candidates: List<String>, fallback: String): Boolean =
+        orderCandidates(candidates, fallback).any { candidate ->
+            probeHealth(healthEndpointFromHub(candidate)).also { if (it) resolvedHubEndpoint = candidate }
+        }
+
+    fun clipEndpointFromHub(hubEndpoint: String): String = "${baseUrlFromEndpoint(hubEndpoint)}/clip"
+
+    /** Text on the PC clipboard. Only ever called from a tap on "Paste from PC". */
+    fun fetchPcClipboard(hubEndpoint: String, token: String, hosts: List<String>): AgentCallResult =
+        clipCall(hubEndpoint, token, hosts) { get() }
+
+    /** Put [text] on the PC clipboard. Only ever called from a tap on "to PC". */
+    fun sendToPcClipboard(text: String, hubEndpoint: String, token: String, hosts: List<String>): AgentCallResult =
+        clipCall(hubEndpoint, token, hosts) {
+            post(wireJson.encodeToString(FixWirePayload(text)).toRequestBody("application/json; charset=utf-8".toMediaType()))
+        }
+
+    private fun clipCall(
+        hubEndpoint: String,
+        token: String,
+        hosts: List<String>,
+        method: Request.Builder.() -> Request.Builder,
+    ): AgentCallResult {
+        if (token.isBlank()) return AgentCallResult.MissingConfig
+        val hub = autoResolveHubEndpoint(hosts, hubEndpoint)
+        if (hub.isBlank()) return AgentCallResult.MissingConfig
+        val req = Request.Builder().url(clipEndpointFromHub(hub)).method()
+            .header("Authorization", "Bearer ${token.trim()}")
+            .build()
+        return executeAnswerCall(statusClient, req)
+    }
+
     private fun probeHealth(url: String, bearerToken: String = ""): Boolean {
         if (!url.startsWith("http://") && !url.startsWith("https://")) return false
         return try {

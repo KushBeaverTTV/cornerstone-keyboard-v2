@@ -45,8 +45,13 @@ android {
         debug {
             isMinifyEnabled = false
         }
+        // What goes on the phone. A debuggable app cannot be fully optimised by Android, which is
+        // most visible in exactly this kind of UI. Signed with the same key as debug, so it updates
+        // the installed keyboard in place and keeps settings and learned typing.
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 

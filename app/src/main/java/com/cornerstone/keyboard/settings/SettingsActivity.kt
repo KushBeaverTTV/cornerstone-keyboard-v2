@@ -69,6 +69,8 @@ import androidx.lifecycle.lifecycleScope
 import com.cornerstone.keyboard.agent.AgentHubClient
 import com.cornerstone.keyboard.agent.AgentLiveStatus
 import com.cornerstone.keyboard.data.DictationBackendType
+import com.cornerstone.keyboard.data.HapticFeel
+import com.cornerstone.keyboard.data.KeySound
 import com.cornerstone.keyboard.data.KeyboardMode
 import com.cornerstone.keyboard.data.KeyboardPrefsStore
 import com.cornerstone.keyboard.predict.TouchModel
@@ -477,6 +479,22 @@ private fun ThemeTab(
         }
     }
 
+    SectionCard("KEY FEEL", palette) {
+        ToggleRow("Keys glow, brighter as you find your rhythm", settings.keyGlow, palette) { scope.launch { prefsStore.set(PrefKeys.KEY_GLOW, it) } }
+        ToggleRow("Vibrate on each key", settings.hapticFeedback, palette) { scope.launch { prefsStore.set(PrefKeys.HAPTIC_FEEDBACK, it) } }
+        if (settings.hapticFeedback) {
+            ChoiceRow(HapticFeel.entries.map { it.label }, settings.hapticFeel.ordinal, palette) {
+                scope.launch { prefsStore.set(PrefKeys.HAPTIC_FEEL, HapticFeel.entries[it].key) }
+            }
+        }
+        ToggleRow("Key sounds (silent when your phone is)", settings.soundOnKeypress, palette) { scope.launch { prefsStore.set(PrefKeys.SOUND_ON_KEYPRESS, it) } }
+        if (settings.soundOnKeypress) {
+            ChoiceRow(KeySound.entries.map { it.label }, settings.keySound.ordinal, palette) {
+                scope.launch { prefsStore.set(PrefKeys.KEY_SOUND, KeySound.entries[it].key) }
+            }
+        }
+    }
+
     SectionCard("KEYCAP CLARITY", palette) {
         ToggleRow("Key borders (crisp phone readability)", settings.showKeyBorders, palette) { scope.launch { prefsStore.set(PrefKeys.SHOW_KEY_BORDERS, it) } }
         ToggleRow("Long-press symbol hints on keys", settings.showKeyHints, palette) { scope.launch { prefsStore.set(PrefKeys.SHOW_KEY_HINTS, it) } }
@@ -591,8 +609,6 @@ private fun TypingTab(
         ToggleRow("Spacebar swipe cursor control", settings.spacebarCursorControl, palette) { scope.launch { prefsStore.set(PrefKeys.SPACEBAR_CURSOR, it) } }
         ToggleRow("Backspace swipe word delete", settings.backspaceSwipeDelete, palette) { scope.launch { prefsStore.set(PrefKeys.BACKSPACE_SWIPE_DELETE, it) } }
         ToggleRow("On-device Qwen LM judge (experimental, ~550 MB RAM)", settings.onDeviceLmEnabled, palette) { scope.launch { prefsStore.set(PrefKeys.ON_DEVICE_LM_ENABLED, it) } }
-        ToggleRow("Haptic vibration on keypress", settings.hapticFeedback, palette) { scope.launch { prefsStore.set(PrefKeys.HAPTIC_FEEDBACK, it) } }
-        ToggleRow("Sound on keypress", settings.soundOnKeypress, palette) { scope.launch { prefsStore.set(PrefKeys.SOUND_ON_KEYPRESS, it) } }
     }
 
     SectionCard("PERSONAL DICTIONARY & BLACKLIST", palette) {
@@ -874,5 +890,31 @@ private fun ToggleRow(label: String, checked: Boolean, palette: KeyboardPalette,
     Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         Text(label, color = palette.keyText, fontSize = 13.sp, modifier = Modifier.weight(1f).padding(end = 8.dp))
         Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+private fun ChoiceRow(labels: List<String>, selected: Int, palette: KeyboardPalette, onPick: (Int) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        labels.forEachIndexed { i, label ->
+            val active = i == selected
+            Surface(
+                color = if (active) palette.accentSurface else palette.functionalKeySurface,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.weight(1f).clickable { onPick(i) },
+            ) {
+                Text(
+                    label,
+                    color = if (active) palette.onAccent else palette.keyText,
+                    fontSize = 13.sp,
+                    fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(vertical = 10.dp),
+                )
+            }
+        }
     }
 }

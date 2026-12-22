@@ -125,6 +125,14 @@ class SwipeGestureTracker(
             totalPathPx >= minSwipeCommitPx &&
             maxDisplacementPx >= minSwipeCommitPx * 0.72f
 
+    inline fun forEachSample(block: (x: Float, y: Float, tMs: Long) -> Unit) {
+        for (i in 0 until pointCount) block(sampleX(i), sampleY(i), sampleT(i))
+    }
+
+    fun sampleX(i: Int): Float = xs[i]
+    fun sampleY(i: Int): Float = ys[i]
+    fun sampleT(i: Int): Long = ts[i]
+
     fun toRawOffsets(): List<Pair<Float, Float>> {
         val out = ArrayList<Pair<Float, Float>>(pointCount)
         for (i in 0 until pointCount) {

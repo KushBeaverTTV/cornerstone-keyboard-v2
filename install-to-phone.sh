@@ -8,9 +8,9 @@ echo "1/4 Syncing live PC Agent Hub & Dictation pairing into gitignored local.pr
 python3 "$ROOT/tools/sync-local-pairing.py"
 
 echo "2/4 Running unit tests & building APK..."
-./gradlew testDebugUnitTest assembleDebug --no-daemon
+./gradlew testDebugUnitTest assembleRelease --no-daemon
 
-APK="$ROOT/app/build/outputs/apk/debug/app-debug.apk"
+APK="$ROOT/app/build/outputs/apk/release/app-release.apk"
 echo "3/4 Checking connected Android phone via ADB..."
 if adb get-state >/dev/null 2>&1; then
     echo "Installing $APK..."

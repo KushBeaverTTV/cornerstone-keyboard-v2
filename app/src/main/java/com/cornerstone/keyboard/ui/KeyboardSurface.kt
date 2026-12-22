@@ -1,11 +1,10 @@
 package com.cornerstone.keyboard.ui
 
+import android.animation.ValueAnimator
 import android.content.res.Configuration
 import android.graphics.Paint
 import android.graphics.Typeface
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -30,18 +29,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -76,6 +77,7 @@ import com.cornerstone.keyboard.predict.TapPoint
 import com.cornerstone.keyboard.predict.TouchModel
 import com.cornerstone.keyboard.theme.KeyboardPalette
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -126,12 +128,6 @@ private data class ActivePointer(
     var timerJob: Job? = null,
 )
 
-/** Snapshot of a finished swipe trail that fades smoothly while the next gesture can start at once. */
-private data class FadingSwipeTrail(
-    val points: List<Offset>,
-    val token: Long,
-)
-
 /**
  * High-responsiveness, 120fps single-Canvas multi-touch keyboard surface.
  *
@@ -155,13 +151,13 @@ fun KeyboardSurface(
     onBackspaceSwipeWord: () -> Unit,
     onSwipeFinished: (points: List<SwipePoint>, keyCenters: List<NormalizedKeyCenter>, fallbackKey: KeySpec?) -> Unit,
     onSwipePreview: (points: List<SwipePoint>, keyCenters: List<NormalizedKeyCenter>) -> Unit = { _, _ -> },
-    swipePreviewWord: String? = null,
     onKeyGeometryChanged: (KeyGeometry) -> Unit = {},
     onSpacebarLongPress: () -> Unit = {},
     smartKeyHitBoostCheck: ((candidateChar: Char) -> Boolean)? = null,
     onFloatingDrag: (deltaXFraction: Float, deltaLiftDp: Float) -> Unit = { _, _ -> },
     onModeChange: (KeyboardMode) -> Unit,
     onKeyTouchDownHaptic: (strong: Boolean) -> Unit,
+    onKeyTouchDownSound: (KeyRole) -> Unit = {},
     onGestureTickHaptic: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -231,10 +227,10 @@ fun KeyboardSurface(
                         onBackspaceSwipeWord = onBackspaceSwipeWord,
                         onSwipeFinished = onSwipeFinished,
                         onSwipePreview = onSwipePreview,
-                        swipePreviewWord = swipePreviewWord,
                         onKeyGeometryChanged = onKeyGeometryChanged,
                         smartKeyHitBoostCheck = smartKeyHitBoostCheck,
                         onKeyTouchDownHaptic = onKeyTouchDownHaptic,
+            onKeyTouchDownSound = onKeyTouchDownSound,
                         onGestureTickHaptic = onGestureTickHaptic,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -282,10 +278,10 @@ fun KeyboardSurface(
             onBackspaceSwipeWord = onBackspaceSwipeWord,
             onSwipeFinished = onSwipeFinished,
             onSwipePreview = onSwipePreview,
-            swipePreviewWord = swipePreviewWord,
             onKeyGeometryChanged = onKeyGeometryChanged,
             smartKeyHitBoostCheck = smartKeyHitBoostCheck,
             onKeyTouchDownHaptic = onKeyTouchDownHaptic,
+            onKeyTouchDownSound = onKeyTouchDownSound,
             onGestureTickHaptic = onGestureTickHaptic,
             modifier = Modifier.weight(boardWeight),
         )
@@ -362,10 +358,10 @@ private fun KeyGridSurface(
     onBackspaceSwipeWord: () -> Unit,
     onSwipeFinished: (List<SwipePoint>, List<NormalizedKeyCenter>, KeySpec?) -> Unit,
     onSwipePreview: (List<SwipePoint>, List<NormalizedKeyCenter>) -> Unit,
-    swipePreviewWord: String?,
     onKeyGeometryChanged: (KeyGeometry) -> Unit,
     smartKeyHitBoostCheck: ((Char) -> Boolean)?,
     onKeyTouchDownHaptic: (Boolean) -> Unit,
+    onKeyTouchDownSound: (KeyRole) -> Unit,
     onGestureTickHaptic: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -385,6 +381,7 @@ private fun KeyGridSurface(
     val currentOnSwipePreview by rememberUpdatedState(onSwipePreview)
     val currentSmartBoost by rememberUpdatedState(smartKeyHitBoostCheck)
     val currentOnDownHaptic by rememberUpdatedState(onKeyTouchDownHaptic)
+    val currentOnDownSound by rememberUpdatedState(onKeyTouchDownSound)
     val currentOnTickHaptic by rememberUpdatedState(onGestureTickHaptic)
 
     val hasCompactNumberRow = layout.page == KeyboardPage.ALPHA &&
@@ -405,34 +402,40 @@ private fun KeyGridSurface(
         (baseHeight * landscapeFactor * settings.keyboardHeightScale).dp
     }
 
-    // Read ONLY inside Canvas draw scope -> zero recompositions on press/release!
-    val pressedKeyIds = remember { HashSet<String>(8) }
-    var drawTick by remember { mutableIntStateOf(0) }
-    val swipeTrailPx = remember { mutableStateListOf<Offset>() }
-    var fadingTrail by remember { mutableStateOf<FadingSwipeTrail?>(null) }
-    val fadingTrailAlpha = remember { Animatable(0f) }
-    var trailTokenCounter by remember { mutableStateOf(0L) }
-    var activeSwipeFingerX by remember { mutableStateOf<Float?>(null) }
-    var previewKey by remember { mutableStateOf<PositionedKey?>(null) }
+    // Everything that moves lives in plain objects and is read only while drawing, so a key press
+    // never recomposes anything. `frame` is the single signal that asks for a redraw.
+    val motion = remember { KeyMotion() }
+    val momentum = remember { TypingMomentum() }
+    val ribbon = remember { SwipeRibbon() }
+    val pressedNow = remember { HashSet<String>(8) }
+    var frame by remember { mutableIntStateOf(0) }
+    val wake = remember { Channel<Unit>(Channel.CONFLATED) }
     var activePopupKey by remember { mutableStateOf<PositionedKey?>(null) }
     var activePopupIndex by remember { mutableIntStateOf(0) }
+    val density0 = density.density
+    // Honour the phone's "remove animations" accessibility setting.
+    val glowAllowed = remember { ValueAnimator.areAnimatorsEnabled() }
 
-    LaunchedEffect(fadingTrail?.token) {
-        if (fadingTrail != null) {
-            fadingTrailAlpha.snapTo(1f)
-            fadingTrailAlpha.animateTo(0f, animationSpec = tween(durationMillis = 220))
-            fadingTrail = null
+    // Runs only while something is moving, then sleeps until the next touch.
+    LaunchedEffect(Unit) {
+        for (signal in wake) {
+            do {
+                val moving = withFrameNanos { now ->
+                    val keysMoving = motion.step(now)
+                    val trailMoving = ribbon.build(now / 1_000_000L, TRAIL_WIDTH_DP * density0)
+                    frame++
+                    keysMoving || trailMoving
+                }
+            } while (moving)
         }
     }
 
     LaunchedEffect(layout.page) {
-        pressedKeyIds.clear()
-        swipeTrailPx.clear()
-        fadingTrail = null
-        activeSwipeFingerX = null
-        previewKey = null
+        pressedNow.clear()
+        motion.clear()
+        ribbon.clear()
         activePopupKey = null
-        drawTick++
+        frame++
     }
 
     // Reusable native Paint instances — zero per-frame allocations!
@@ -554,16 +557,38 @@ private fun KeyGridSurface(
                     val pointers = mutableMapOf<PointerId, ActivePointer>()
 
                     fun syncPressedVisuals() {
-                        pressedKeyIds.clear()
-                        pointers.values.forEach { pressedKeyIds.add(it.key.spec.id) }
-                        drawTick++
-                        val latestTap = pointers.values.lastOrNull {
-                            it.mode == PointerMode.TAP &&
-                                (it.key.spec.role == KeyRole.LETTER ||
-                                    it.key.spec.role == KeyRole.NUMBER ||
-                                    it.key.spec.role == KeyRole.PUNCTUATION)
+                        val now = System.nanoTime()
+                        val held = pointers.values.mapTo(HashSet(4)) { it.key.spec.id }
+                        for (id in pressedNow) if (id !in held) motion.release(id, now)
+                        for (track in pointers.values) {
+                            val spec = track.key.spec
+                            if (spec.id in pressedNow) continue
+                            val bubble = currentSettings.showKeyPreview && track.mode == PointerMode.TAP &&
+                                (spec.role == KeyRole.LETTER || spec.role == KeyRole.NUMBER || spec.role == KeyRole.PUNCTUATION)
+                            val heat = when (spec.role) {
+                                KeyRole.BACKSPACE -> { momentum.onMistake(now); 0f }
+                                KeyRole.SHIFT -> momentum.value(now)
+                                else -> momentum.onTap(now)
+                            }
+                            motion.press(spec.id, now, bubble, if (glowAllowed && currentSettings.keyGlow) GLOW_BASE + GLOW_HEAT * heat else 0f)
                         }
-                        previewKey = if (currentSettings.showKeyPreview) latestTap?.key else null
+                        pressedNow.clear()
+                        pressedNow.addAll(held)
+                        frame++
+                        wake.trySend(Unit)
+                    }
+
+                    fun trail(x: Float, y: Float, tMs: Long) {
+                        ribbon.add(x, y, tMs)
+                        wake.trySend(Unit)
+                    }
+
+                    /** Start the visible trail from the samples already collected since touch-down. */
+                    fun startTrail(track: ActivePointer) {
+                        ribbon.clear()
+                        track.tracker.forEachSample { x, y, t -> ribbon.add(x, y, t) }
+                        motion.hideBubble(track.key.spec.id)
+                        wake.trySend(Unit)
                     }
 
                     /**
@@ -618,10 +643,8 @@ private fun KeyGridSurface(
                                     com.cornerstone.keyboard.ime.SwipeDiagLog.record("cancel_clear count=${pointers.size}")
                                     pointers.values.forEach { it.timerJob?.cancel() }
                                     pointers.clear()
-                                    swipeTrailPx.clear()
-                                    activeSwipeFingerX = null
+                                    ribbon.clear()
                                     activePopupKey = null
-                                    previewKey = null
                                     syncPressedVisuals()
                                 }
                                 continue
@@ -663,6 +686,7 @@ private fun KeyGridSurface(
 
                                     val isFunctional = hit.spec.role != KeyRole.LETTER && hit.spec.role != KeyRole.NUMBER
                                     currentOnDownHaptic(isFunctional)
+                                    currentOnDownSound(hit.spec.role)
 
                                     when {
                                         hit.spec.role == KeyRole.BACKSPACE -> {
@@ -715,7 +739,8 @@ private fun KeyGridSurface(
                                                     track.selectedPopupIndex = 0
                                                     activePopupKey = hit
                                                     activePopupIndex = 0
-                                                    previewKey = null
+                                                    motion.hideBubble(hit.spec.id)
+                                                    frame++
                                                     currentOnTickHaptic()
                                                 }
                                             }
@@ -747,10 +772,7 @@ private fun KeyGridSurface(
                                                     track.tracker.addSample(pos.x, pos.y, tMs = change.uptimeMillis, force = true)
                                                 }
                                                 if (canPromoteToSwipe && track.tracker.shouldCommitAsSwipe(minSwipeCommitPx)) {
-                                                    val trailSnapshot = track.tracker.toRawOffsets().map { (rx, ry) -> Offset(rx, ry) }
-                                                    if (trailSnapshot.size >= 2) {
-                                                        fadingTrail = FadingSwipeTrail(trailSnapshot, ++trailTokenCounter)
-                                                    }
+                                                    startTrail(track)
                                                     val pts = track.tracker.toNormalizedSwipePoints(boardWidthPx, boardHeightPx)
                                                     currentOnSwipeFinished(pts, currentCenters, track.downKey.spec)
                                                 } else {
@@ -776,19 +798,13 @@ private fun KeyGridSurface(
                                                 // Capture any batched hardware samples right before lift-off!
                                                 for (h in change.historical) {
                                                     if (track.tracker.addSample(h.position.x, h.position.y, tMs = h.uptimeMillis)) {
-                                                        swipeTrailPx.add(h.position)
+                                                        trail(h.position.x, h.position.y, h.uptimeMillis)
                                                     }
                                                 }
                                                 // Preserve exact lift-off point even on fast 2-event flicks.
                                                 if (track.tracker.addSample(pos.x, pos.y, tMs = change.uptimeMillis, force = true)) {
-                                                    swipeTrailPx.add(pos)
+                                                    trail(pos.x, pos.y, change.uptimeMillis)
                                                 }
-                                                val trailSnapshot = swipeTrailPx.toList()
-                                                if (trailSnapshot.size >= 2) {
-                                                    fadingTrail = FadingSwipeTrail(trailSnapshot, ++trailTokenCounter)
-                                                }
-                                                activeSwipeFingerX = null
-                                                swipeTrailPx.clear()
                                                 if (track.tracker.shouldCommitAsSwipe(minSwipeCommitPx)) {
                                                     val pts = track.tracker.toNormalizedSwipePoints(boardWidthPx, boardHeightPx)
                                                     val fallbackSpec = if (track.downKey.spec.role == KeyRole.LETTER) {
@@ -835,11 +851,11 @@ private fun KeyGridSurface(
                                     if (trackSamplesForSwipe) {
                                         for (h in change.historical) {
                                             if (track.tracker.addSample(h.position.x, h.position.y, tMs = h.uptimeMillis) && track.mode == PointerMode.SWIPE) {
-                                                swipeTrailPx.add(h.position)
+                                                trail(h.position.x, h.position.y, h.uptimeMillis)
                                             }
                                         }
                                         if (track.tracker.addSample(pos.x, pos.y, tMs = change.uptimeMillis) && track.mode == PointerMode.SWIPE) {
-                                            swipeTrailPx.add(pos)
+                                            trail(pos.x, pos.y, change.uptimeMillis)
                                         }
                                     }
 
@@ -882,13 +898,7 @@ private fun KeyGridSurface(
                                                     }
                                                     track.timerJob?.cancel()
                                                     track.mode = PointerMode.SWIPE
-                                                    previewKey = null
-                                                    fadingTrail = null
-                                                    swipeTrailPx.clear()
-                                                    for ((rx, ry) in track.tracker.toRawOffsets()) {
-                                                        swipeTrailPx.add(Offset(rx, ry))
-                                                    }
-                                                    activeSwipeFingerX = pos.x
+                                                    startTrail(track)
                                                     currentOnTickHaptic()
                                                     val nowMs = System.currentTimeMillis()
                                                     track.lastPreviewSentMs = nowMs
@@ -896,7 +906,6 @@ private fun KeyGridSurface(
                                                         track.tracker.toNormalizedSwipePoints(boardWidthPx, boardHeightPx),
                                                         currentCenters,
                                                     )
-                                                    drawTick++
                                                 }
                                                 // Spacebar swipe cursor control (horizontal only — upward glide rescues to swipe above)
                                                 track.key.spec.role == KeyRole.SPACE &&
@@ -906,7 +915,6 @@ private fun KeyGridSurface(
                                                     track.timerJob?.cancel()
                                                     track.mode = PointerMode.SPACE_CURSOR
                                                     track.cursorAccumPx = dxTotal
-                                                    previewKey = null
                                                 }
                                                 // Backspace swipe left word deletion
                                                 track.key.spec.role == KeyRole.BACKSPACE &&
@@ -945,13 +953,8 @@ private fun KeyGridSurface(
                                             ) {
                                                 activePopupKey = null
                                                 track.mode = PointerMode.SWIPE
-                                                swipeTrailPx.clear()
-                                                for ((rx, ry) in track.tracker.toRawOffsets()) {
-                                                    swipeTrailPx.add(Offset(rx, ry))
-                                                }
-                                                activeSwipeFingerX = pos.x
+                                                startTrail(track)
                                                 currentOnTickHaptic()
-                                                drawTick++
                                             } else {
                                                 val popups = track.key.spec.popups
                                                 if (popups.isNotEmpty()) {
@@ -966,14 +969,6 @@ private fun KeyGridSurface(
                                             }
                                         }
                                         PointerMode.SWIPE -> {
-                                            // Sync compacted trail cleanly so visuals & decoder always agree
-                                            if (swipeTrailPx.size > 230) {
-                                                swipeTrailPx.clear()
-                                                for ((rx, ry) in track.tracker.toRawOffsets()) {
-                                                    swipeTrailPx.add(Offset(rx, ry))
-                                                }
-                                            }
-                                            activeSwipeFingerX = pos.x
                                             val nowMs = System.currentTimeMillis()
                                             if (nowMs - track.lastPreviewSentMs >= 32L) {
                                                 track.lastPreviewSentMs = nowMs
@@ -982,7 +977,6 @@ private fun KeyGridSurface(
                                                     currentCenters,
                                                 )
                                             }
-                                            drawTick++
                                         }
                                         PointerMode.SPACE_CURSOR -> {
                                             track.cursorAccumPx += deltaX
@@ -1014,8 +1008,7 @@ private fun KeyGridSurface(
                                     if (canceled != null) {
                                         canceled.timerJob?.cancel()
                                         if (canceled.mode == PointerMode.SWIPE) {
-                                            swipeTrailPx.clear()
-                                            activeSwipeFingerX = null
+                                            ribbon.clear()
                                         }
                                         if (canceled.mode == PointerMode.POPUP) {
                                             activePopupKey = null
@@ -1028,164 +1021,178 @@ private fun KeyGridSurface(
                     }
                 },
         ) {
-            // Single GPU-accelerated Canvas drawing all keycaps, tactile shadows, vector icons & swipe trail
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                @Suppress("UNUSED_VARIABLE")
-                val tick = drawTick // subscribe strictly inside DrawScope (0 recompositions!)
-
-                val cr = CornerRadius(cornerRadiusPx, cornerRadiusPx)
-                val showBorders = settings.showKeyBorders
-                val showHints = settings.showKeyHints
+            val ribbonPath = remember { Path() }
+            val bubbleOverflowPx = with(density) { (if (settings.keyboardMode == KeyboardMode.FLOATING) 24.dp else 48.dp).toPx() }
+            val drawKey: DrawScope.(PositionedKey, Float) -> Unit = { pk, level ->
+                val spec = pk.spec
+                val rect = pk.rect
                 val page = layout.page
+                val showHints = settings.showKeyHints
+                val showBorders = settings.showKeyBorders
+                val down = level.coerceIn(0f, 1f)
+                val isShiftActive = spec.role == KeyRole.SHIFT && shiftState != ShiftState.OFF
+                val cr = CornerRadius(cornerRadiusPx, cornerRadiusPx)
+                val bgColor = when {
+                    spec.role == KeyRole.ENTER ->
+                        lerp(palette.actionKeySurface, palette.keyboardBackground, 0.18f * down)
+                    isShiftActive -> palette.accentSurface
+                    spec.role == KeyRole.LETTER || spec.role == KeyRole.NUMBER || spec.role == KeyRole.SPACE ->
+                        lerp(palette.keySurface, palette.keyPressedSurface, down)
+                    else ->
+                        lerp(palette.functionalKeySurface, palette.functionalKeyPressedSurface, down)
+                }
+                val fgColor = when {
+                    spec.role == KeyRole.ENTER -> palette.actionKeyText
+                    isShiftActive -> palette.onAccent
+                    spec.role == KeyRole.LETTER || spec.role == KeyRole.NUMBER || spec.role == KeyRole.SPACE -> palette.keyText
+                    else -> palette.functionalKeyText
+                }
 
-                for (pk in positionedKeys) {
-                    val spec = pk.spec
-                    val rect = pk.rect
-                    val isPressed = spec.id in pressedKeyIds
-                    val isShiftActive = spec.role == KeyRole.SHIFT && shiftState != ShiftState.OFF
-
-                    val bgColor = when {
-                        spec.role == KeyRole.ENTER ->
-                            if (isPressed) palette.actionKeySurface.copy(alpha = 0.82f) else palette.actionKeySurface
-                        isShiftActive -> palette.accentSurface
-                        spec.role == KeyRole.LETTER || spec.role == KeyRole.NUMBER || spec.role == KeyRole.SPACE ->
-                            if (isPressed) palette.keyPressedSurface else palette.keySurface
-                        else ->
-                            if (isPressed) palette.functionalKeyPressedSurface else palette.functionalKeySurface
-                    }
-                    val fgColor = when {
-                        spec.role == KeyRole.ENTER -> palette.actionKeyText
-                        isShiftActive -> palette.onAccent
-                        spec.role == KeyRole.LETTER || spec.role == KeyRole.NUMBER || spec.role == KeyRole.SPACE -> palette.keyText
-                        else -> palette.functionalKeyText
-                    }
-
-                    // 1. Subtle 1.35dp bottom physical keycap shadow (flattened slightly when pressed)
-                    if (!isPressed) {
-                        drawRoundRect(
-                            color = palette.keyShadow,
-                            topLeft = Offset(rect.left, rect.top + shadowOffsetPx),
-                            size = Size(rect.width, rect.height),
-                            cornerRadius = cr,
-                        )
-                    }
-
-                    // 2. Keycap surface
-                    val pressShiftY = if (isPressed) shadowOffsetPx * 0.5f else 0f
-                    val topLeft = Offset(rect.left, rect.top + pressShiftY)
-                    val keySize = Size(rect.width, rect.height)
+                // 1. Subtle 1.35dp bottom physical keycap shadow (flattened slightly when pressed)
+                // The cap travels down onto its shadow and, on the bounce, a touch above rest.
+                val pressShiftY = shadowOffsetPx * level
+                if (down < 0.98f) {
                     drawRoundRect(
-                        color = bgColor,
+                        color = palette.keyShadow,
+                        topLeft = Offset(rect.left, rect.top + shadowOffsetPx),
+                        size = Size(rect.width, rect.height),
+                        cornerRadius = cr,
+                    )
+                }
+
+                // 2. Keycap surface
+                val topLeft = Offset(rect.left, rect.top + pressShiftY)
+                val keySize = Size(rect.width, rect.height)
+                drawRoundRect(
+                    color = bgColor,
+                    topLeft = topLeft,
+                    size = keySize,
+                    cornerRadius = cr,
+                )
+
+                // 3. Optional subtle hairline border (off by default for sleek Gboard/iOS look)
+                if (showBorders && spec.role != KeyRole.ENTER) {
+                    drawRoundRect(
+                        color = palette.keyBorder,
                         topLeft = topLeft,
                         size = keySize,
                         cornerRadius = cr,
+                        style = Stroke(width = borderWidthPx),
                     )
+                }
 
-                    // 3. Optional subtle hairline border (off by default for sleek Gboard/iOS look)
-                    if (showBorders && spec.role != KeyRole.ENTER) {
-                        drawRoundRect(
-                            color = palette.keyBorder,
-                            topLeft = topLeft,
-                            size = keySize,
-                            cornerRadius = cr,
-                            style = Stroke(width = borderWidthPx),
+                val cx = rect.center.x
+                val cy = rect.center.y + pressShiftY
+
+                // 4. Muted secondary corner hint (top-right, low contrast, never collides with main letter)
+                val hintText = if (showHints) spec.hint else null
+                val hasVisibleHint = !hintText.isNullOrEmpty()
+                if (hasVisibleHint) {
+                    drawIntoCanvas { canvas ->
+                        hintPaint.color = palette.keyHintText.toArgb()
+                        hintPaint.textSize = hintTextSizePx
+                        val fm = hintPaint.fontMetrics
+                        canvas.nativeCanvas.drawText(
+                            hintText,
+                            rect.right - hintPadEndPx,
+                            rect.top + pressShiftY + hintPadTopPx - fm.ascent,
+                            hintPaint,
                         )
-                    }
-
-                    val cx = rect.center.x
-                    val cy = rect.center.y + pressShiftY
-
-                    // 4. Muted secondary corner hint (top-right, low contrast, never collides with main letter)
-                    val hintText = if (showHints) spec.hint else null
-                    val hasVisibleHint = !hintText.isNullOrEmpty()
-                    if (hasVisibleHint) {
-                        drawIntoCanvas { canvas ->
-                            hintPaint.color = palette.keyHintText.toArgb()
-                            hintPaint.textSize = hintTextSizePx
-                            val fm = hintPaint.fontMetrics
-                            canvas.nativeCanvas.drawText(
-                                hintText,
-                                rect.right - hintPadEndPx,
-                                rect.top + pressShiftY + hintPadTopPx - fm.ascent,
-                                hintPaint,
-                            )
-                        }
-                    }
-
-                    // 5. Custom unified vector icons for special keys, optical baseline text for glyphs
-                    when (spec.role) {
-                        KeyRole.SHIFT -> drawShiftIcon(cx, cy, fgColor, shiftState)
-                        KeyRole.BACKSPACE -> drawBackspaceIcon(cx, cy, fgColor)
-                        KeyRole.EMOJI -> drawEmojiIcon(cx, cy, fgColor)
-                        KeyRole.LANGUAGE_SWITCH -> drawGlobeIcon(cx, cy, fgColor)
-                        KeyRole.ENTER -> drawEnterActionIcon(cx, cy, fgColor, imeAction, mediumPaint, smallLabelSizePx)
-                        else -> {
-                            val label = spec.displayLabel(shiftState, page)
-                            val paint = when (spec.role) {
-                                KeyRole.LETTER -> letterPaint
-                                KeyRole.NUMBER -> if (pk.isNumberRow) mediumPaint else letterPaint
-                                else -> mediumPaint
-                            }
-                            paint.textSize = when {
-                                pk.isNumberRow -> numberRowTextSizePx
-                                spec.role == KeyRole.LETTER || spec.role == KeyRole.NUMBER -> letterTextSizePx
-                                spec.role == KeyRole.PUNCTUATION -> if (label.length > 2) smallLabelSizePx else punctTextSizePx
-                                spec.role == KeyRole.SPACE -> spaceLabelSizePx
-                                else -> smallLabelSizePx
-                            }
-                            paint.color = if (spec.role == KeyRole.SPACE) {
-                                fgColor.copy(alpha = 0.64f).toArgb()
-                            } else {
-                                fgColor.toArgb()
-                            }
-                            // Uniform row baseline: every letter in a row aligns cleanly on one baseline!
-                            val fm = paint.fontMetrics
-                            val baselineY = cy - (fm.ascent + fm.descent) * 0.5f +
-                                (if (hasVisibleHint) hintLetterShiftPx else 0f)
-                            drawIntoCanvas { canvas ->
-                                canvas.nativeCanvas.drawText(label, cx, baselineY, paint)
-                            }
-                        }
                     }
                 }
 
-                // Live tapered glowing swipe/glide trail + smooth 220ms fade-out trail
-                val activePts = if (swipeTrailPx.size >= 2) swipeTrailPx else null
-                val fadePts = if (activePts == null) fadingTrail?.points?.takeIf { it.size >= 2 } else null
-                val trailPts = activePts ?: fadePts
-                val trailAlpha = if (activePts != null) 1f else fadingTrailAlpha.value
-                if (trailPts != null && trailAlpha > 0.01f) {
-                    drawTaperedSwipeTrail(
-                        points = trailPts,
-                        color = palette.swipeTrail,
-                        alpha = trailAlpha,
-                        maxStrokePx = 9.0.dp.toPx(),
-                        glowStrokePx = 16.0.dp.toPx(),
-                    )
+                // 5. Custom unified vector icons for special keys, optical baseline text for glyphs
+                when (spec.role) {
+                    KeyRole.SHIFT -> drawShiftIcon(cx, cy, fgColor, shiftState)
+                    KeyRole.BACKSPACE -> drawBackspaceIcon(cx, cy, fgColor)
+                    KeyRole.EMOJI -> drawEmojiIcon(cx, cy, fgColor)
+                    KeyRole.LANGUAGE_SWITCH -> drawGlobeIcon(cx, cy, fgColor)
+                    KeyRole.ENTER -> drawEnterActionIcon(cx, cy, fgColor, imeAction, mediumPaint, smallLabelSizePx)
+                    else -> {
+                        val label = spec.displayLabel(shiftState, page)
+                        val paint = when (spec.role) {
+                            KeyRole.LETTER -> letterPaint
+                            KeyRole.NUMBER -> if (pk.isNumberRow) mediumPaint else letterPaint
+                            else -> mediumPaint
+                        }
+                        paint.textSize = when {
+                            pk.isNumberRow -> numberRowTextSizePx
+                            spec.role == KeyRole.LETTER || spec.role == KeyRole.NUMBER -> letterTextSizePx
+                            spec.role == KeyRole.PUNCTUATION -> if (label.length > 2) smallLabelSizePx else punctTextSizePx
+                            spec.role == KeyRole.SPACE -> spaceLabelSizePx
+                            else -> smallLabelSizePx
+                        }
+                        paint.color = if (spec.role == KeyRole.SPACE) {
+                            fgColor.copy(alpha = 0.64f).toArgb()
+                        } else {
+                            fgColor.toArgb()
+                        }
+                        // Uniform row baseline: every letter in a row aligns cleanly on one baseline!
+                        val fm = paint.fontMetrics
+                        val baselineY = cy - (fm.ascent + fm.descent) * 0.5f +
+                            (if (hasVisibleHint) hintLetterShiftPx else 0f)
+                        drawIntoCanvas { canvas ->
+                            canvas.nativeCanvas.drawText(label, cx, baselineY, paint)
+                        }
+                    }
                 }
             }
 
-            // Elevated keypress preview bubble above pressed key
-            val pKey = previewKey
-            if (pKey != null && activePopupKey == null) {
-                val pillW = with(density) { 46.dp.toPx() }
-                val pillH = with(density) { 54.dp.toPx() }
-                val left = (pKey.rect.center.x - pillW / 2f).coerceIn(4f, (boardWidthPx - pillW - 4f).coerceAtLeast(4f))
-                val top = (pKey.rect.top - pillH - 6f).coerceAtLeast(-pillH * 0.42f)
-                Surface(
-                    color = palette.popupSurface,
-                    shape = RoundedCornerShape(12.dp),
-                    shadowElevation = 6.dp,
-                    modifier = Modifier
-                        .offset { IntOffset(left.roundToInt(), top.roundToInt()) }
-                        .size(46.dp, 54.dp),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Text(
-                            text = pKey.spec.displayLabel(shiftState, layout.page),
-                            color = palette.popupText,
-                            fontSize = 27.sp,
-                            fontWeight = FontWeight.Medium,
+            // Layer 1: keys at rest. Its own render layer, so it is recorded once and then reused by
+            // the GPU until the layout, shift state or theme changes.
+            Canvas(modifier = Modifier.fillMaxSize().graphicsLayer {}) {
+                for (pk in positionedKeys) drawKey(pk, 0f)
+            }
+
+            // Layer 2: only what is moving - pressed keys, their bubbles and the swipe trail.
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                @Suppress("UNUSED_VARIABLE")
+                val tick = frame // subscribe strictly inside DrawScope (0 recompositions)
+
+                for (pk in positionedKeys) {
+                    val id = pk.spec.id
+                    if (!motion.isAnimating(id)) continue
+                    val rect = pk.rect
+                    val glow = motion.glow(id)
+                    if (glow > 0.01f) {
+                        for (ring in 3 downTo 1) {
+                            val grow = ring * 1.6.dp.toPx()
+                            drawRoundRect(
+                                color = palette.swipeTrail.copy(alpha = (glow * 0.34f).coerceAtMost(1f)),
+                                topLeft = Offset(rect.left - grow, rect.top - grow),
+                                size = Size(rect.width + grow * 2f, rect.height + grow * 2f),
+                                cornerRadius = CornerRadius(cornerRadiusPx + grow, cornerRadiusPx + grow),
+                            )
+                        }
+                    }
+                    // Hide the resting key underneath before drawing it in its new position.
+                    drawRoundRect(
+                        color = palette.keyboardBackground,
+                        topLeft = Offset(rect.left, rect.top),
+                        size = Size(rect.width, rect.height + shadowOffsetPx),
+                        cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx),
+                    )
+                    drawKey(pk, motion.level(id))
+                }
+
+                if (ribbon.outlineSize >= 8) {
+                    drawSwipeRibbon(ribbon, ribbonPath, palette.swipeTrail)
+                }
+
+                if (activePopupKey == null) {
+                    for (pk in positionedKeys) {
+                        val id = pk.spec.id
+                        if (!motion.hasBubble(id)) continue
+                        val shown = motion.level(id).coerceIn(0f, 1f)
+                        if (shown < 0.02f) continue
+                        drawKeyBubble(
+                            rect = pk.rect,
+                            label = pk.spec.displayLabel(shiftState, layout.page),
+                            shown = shown,
+                            boardWidth = size.width,
+                            minTop = -bubbleOverflowPx,
+                            palette = palette,
+                            paint = mediumPaint,
                         )
                     }
                 }
@@ -1246,67 +1253,58 @@ private fun KeyGridSurface(
 // UNIFIED CUSTOM VECTOR ICON SET (consistent 1.9dp rounded strokes across all keys)
 // ============================================================================
 
-/** Sleek tapered + subtly glowing glide trail (thin fading tail -> bold fingertip head). */
-private fun DrawScope.drawTaperedSwipeTrail(
-    points: List<Offset>,
-    color: Color,
-    alpha: Float,
-    maxStrokePx: Float,
-    glowStrokePx: Float,
-) {
-    val n = points.size
-    if (n < 2) return
-    // Subtle outer glow along recent 75% of the gesture
-    val glowStart = (n - 36).coerceAtLeast(0)
-    val glowPath = Path().apply {
-        moveTo(points[glowStart].x, points[glowStart].y)
-        for (i in glowStart + 1 until n) {
-            lineTo(points[i].x, points[i].y)
-        }
-    }
-    drawPath(
-        path = glowPath,
-        color = color.copy(alpha = 0.30f * alpha),
-        style = Stroke(width = glowStrokePx * 1.35f, cap = StrokeCap.Round, join = StrokeJoin.Round),
-    )
-    drawPath(
-        path = glowPath,
-        color = color.copy(alpha = 0.16f * alpha),
-        style = Stroke(width = glowStrokePx * 1.95f, cap = StrokeCap.Round, join = StrokeJoin.Round),
-    )
+private const val TRAIL_WIDTH_DP = 11f
+private const val GLOW_BASE = 0.28f
+private const val GLOW_HEAT = 0.72f
 
-    // Progressive width & opacity segments (smooth ribbon taper without heavy allocations)
-    val windowStart = (n - 52).coerceAtLeast(0)
-    val span = (n - 1 - windowStart).coerceAtLeast(1)
-    for (i in windowStart until n - 1) {
-        val progress = (i - windowStart + 1).toFloat() / span.toFloat()
-        val width = (maxStrokePx * (0.18f + 0.82f * progress * progress)).coerceAtLeast(1.5f)
-        val segAlpha = (0.18f + 0.80f * progress) * alpha
-        drawLine(
-            color = color.copy(alpha = segAlpha),
-            start = points[i],
-            end = points[i + 1],
-            strokeWidth = width,
-            cap = StrokeCap.Round,
-        )
+/** One filled ribbon plus a soft halo and a bright fingertip. */
+private fun DrawScope.drawSwipeRibbon(ribbon: SwipeRibbon, path: Path, color: Color) {
+    val pts = ribbon.outline
+    path.rewind()
+    path.moveTo(pts[0], pts[1])
+    var i = 2
+    while (i < ribbon.outlineSize) {
+        path.lineTo(pts[i], pts[i + 1])
+        i += 2
     }
-    // Crisp glowing fingertip halo + bright core dot
-    val tip = points.last()
-    drawCircle(
-        color = color.copy(alpha = 0.32f * alpha),
-        radius = maxStrokePx * 1.45f,
-        center = tip,
-    )
-    drawCircle(
-        color = color.copy(alpha = 0.96f * alpha),
-        radius = maxStrokePx * 0.68f,
-        center = tip,
-    )
-    drawCircle(
-        color = Color.White.copy(alpha = 0.72f * alpha),
-        radius = maxStrokePx * 0.30f,
-        center = tip,
-    )
+    path.close()
+    val strength = ribbon.strength
+    drawPath(path, color.copy(alpha = 0.10f), style = Stroke(width = 14.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+    drawPath(path, color.copy(alpha = 0.16f), style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+    drawPath(path, color.copy(alpha = 0.88f))
+    val tip = Offset(ribbon.headX, ribbon.headY)
+    val r = TRAIL_WIDTH_DP.dp.toPx() * 0.5f * strength
+    drawCircle(color.copy(alpha = 0.26f * strength), radius = r * 2.6f, center = tip)
+    drawCircle(color, radius = r * 1.15f, center = tip)
+    drawCircle(Color.White.copy(alpha = 0.75f * strength), radius = r * 0.5f, center = tip)
+}
+
+/** Letter bubble above the finger: there at once, shrinking away softly on release. */
+private fun DrawScope.drawKeyBubble(
+    rect: Rect,
+    label: String,
+    shown: Float,
+    boardWidth: Float,
+    minTop: Float,
+    palette: KeyboardPalette,
+    paint: Paint,
+) {
+    val scale = 0.82f + 0.18f * shown
+    val w = maxOf(46.dp.toPx(), rect.width * 1.12f) * scale
+    val h = 52.dp.toPx() * scale
+    val left = (rect.center.x - w / 2f).coerceIn(0f, (boardWidth - w).coerceAtLeast(0f))
+    val restTop = (rect.top - 52.dp.toPx() - 5.dp.toPx()).coerceAtLeast(minTop)
+    val top = restTop + (52.dp.toPx() - h)
+    val radius = CornerRadius(13.dp.toPx() * scale, 13.dp.toPx() * scale)
+    drawRoundRect(Color.Black.copy(alpha = 0.22f * shown), Offset(left, top + 2.dp.toPx()), Size(w, h), radius)
+    drawRoundRect(palette.popupSurface.copy(alpha = shown), Offset(left, top), Size(w, h), radius)
+    drawRoundRect(palette.swipeTrail.copy(alpha = 0.55f * shown), Offset(left, top), Size(w, h), radius, style = Stroke(1.dp.toPx()))
+    paint.textSize = 27.sp.toPx() * scale
+    paint.color = palette.popupText.copy(alpha = shown).toArgb()
+    val fm = paint.fontMetrics
+    drawIntoCanvas {
+        it.nativeCanvas.drawText(label, left + w / 2f, top + h / 2f - (fm.ascent + fm.descent) / 2f, paint)
+    }
 }
 
 private fun DrawScope.drawShiftIcon(cx: Float, cy: Float, color: Color, shiftState: ShiftState) {

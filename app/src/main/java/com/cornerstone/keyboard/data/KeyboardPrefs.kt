@@ -82,6 +82,25 @@ enum class DictationBackendType(val key: String, val label: String) {
     }
 }
 
+enum class HapticFeel(val key: String, val label: String) {
+    CRISP("crisp", "Crisp"),
+    SOFT("soft", "Soft"),
+    DEEP("deep", "Deep");
+
+    companion object {
+        fun fromKey(key: String?): HapticFeel = entries.firstOrNull { it.key == key } ?: CRISP
+    }
+}
+
+enum class KeySound(val key: String, val label: String) {
+    CREAMY("creamy", "Creamy thock"),
+    CLICK("click", "Phone click");
+
+    companion object {
+        fun fromKey(key: String?): KeySound = entries.firstOrNull { it.key == key } ?: CREAMY
+    }
+}
+
 data class KeyboardSettings(
     val themeMode: ThemeMode = ThemeMode.AUTO_PHONE,
     val showKeyBorders: Boolean = false,
@@ -99,7 +118,10 @@ data class KeyboardSettings(
     val floatingBottomLiftDp: Float = 42f,
     val hapticFeedback: Boolean = true,
     val hapticDurationMs: Int = 6,
+    val hapticFeel: HapticFeel = HapticFeel.CRISP,
     val soundOnKeypress: Boolean = false,
+    val keySound: KeySound = KeySound.CREAMY,
+    val keyGlow: Boolean = true,
     val autoCapitalize: Boolean = true,
     val doubleSpacePeriod: Boolean = true,
     val autoCorrect: Boolean = true,
@@ -163,7 +185,10 @@ data class SettingsBackupPayload(
     val keyboardMode: String = KeyboardMode.STANDARD.key,
     val hapticFeedback: Boolean = true,
     val hapticDurationMs: Int = 12,
+    val hapticFeel: String = HapticFeel.CRISP.key,
     val soundOnKeypress: Boolean = false,
+    val keySound: String = KeySound.CREAMY.key,
+    val keyGlow: Boolean = true,
     val autoCapitalize: Boolean = true,
     val doubleSpacePeriod: Boolean = true,
     val autoCorrect: Boolean = true,
@@ -208,7 +233,10 @@ object SettingsBackupCodec {
             keyboardMode = settings.keyboardMode.key,
             hapticFeedback = settings.hapticFeedback,
             hapticDurationMs = settings.hapticDurationMs,
+            hapticFeel = settings.hapticFeel.key,
             soundOnKeypress = settings.soundOnKeypress,
+            keySound = settings.keySound.key,
+            keyGlow = settings.keyGlow,
             autoCapitalize = settings.autoCapitalize,
             doubleSpacePeriod = settings.doubleSpacePeriod,
             autoCorrect = settings.autoCorrect,
@@ -257,6 +285,9 @@ object PrefKeys {
     val HAPTIC_FEEDBACK = booleanPreferencesKey("haptic_feedback")
     val HAPTIC_DURATION_MS = intPreferencesKey("haptic_duration_ms")
     val SOUND_ON_KEYPRESS = booleanPreferencesKey("sound_on_keypress")
+    val HAPTIC_FEEL = stringPreferencesKey("haptic_feel")
+    val KEY_SOUND = stringPreferencesKey("key_sound")
+    val KEY_GLOW = booleanPreferencesKey("key_glow")
     val AUTO_CAPITALIZE = booleanPreferencesKey("auto_capitalize")
     val DOUBLE_SPACE_PERIOD = booleanPreferencesKey("double_space_period")
     val AUTO_CORRECT = booleanPreferencesKey("auto_correct")
@@ -336,7 +367,10 @@ class KeyboardPrefsStore(private val context: Context) {
             floatingBottomLiftDp = (p[PrefKeys.FLOATING_BOTTOM_LIFT] ?: 42f).coerceIn(0f, 180f),
             hapticFeedback = p[PrefKeys.HAPTIC_FEEDBACK] ?: true,
             hapticDurationMs = (p[PrefKeys.HAPTIC_DURATION_MS] ?: 6).coerceIn(1, 50),
+            hapticFeel = HapticFeel.fromKey(p[PrefKeys.HAPTIC_FEEL]),
             soundOnKeypress = p[PrefKeys.SOUND_ON_KEYPRESS] ?: false,
+            keySound = KeySound.fromKey(p[PrefKeys.KEY_SOUND]),
+            keyGlow = p[PrefKeys.KEY_GLOW] ?: true,
             autoCapitalize = p[PrefKeys.AUTO_CAPITALIZE] ?: true,
             doubleSpacePeriod = p[PrefKeys.DOUBLE_SPACE_PERIOD] ?: true,
             autoCorrect = p[PrefKeys.AUTO_CORRECT] ?: true,
@@ -404,7 +438,10 @@ class KeyboardPrefsStore(private val context: Context) {
             p[PrefKeys.KEYBOARD_MODE] = payload.keyboardMode
             p[PrefKeys.HAPTIC_FEEDBACK] = payload.hapticFeedback
             p[PrefKeys.HAPTIC_DURATION_MS] = payload.hapticDurationMs.coerceIn(1, 50)
+            p[PrefKeys.HAPTIC_FEEL] = payload.hapticFeel
             p[PrefKeys.SOUND_ON_KEYPRESS] = payload.soundOnKeypress
+            p[PrefKeys.KEY_SOUND] = payload.keySound
+            p[PrefKeys.KEY_GLOW] = payload.keyGlow
             p[PrefKeys.AUTO_CAPITALIZE] = payload.autoCapitalize
             p[PrefKeys.DOUBLE_SPACE_PERIOD] = payload.doubleSpacePeriod
             p[PrefKeys.AUTO_CORRECT] = payload.autoCorrect

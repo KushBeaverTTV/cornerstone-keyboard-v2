@@ -1,5 +1,11 @@
 package com.cornerstone.keyboard.ui
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import android.view.KeyEvent
 import android.view.View
 import androidx.compose.foundation.Canvas
@@ -209,6 +215,7 @@ fun ActionBarStrip(
     dictationState: DictationUiState,
     isPrivateField: Boolean,
     swipePreviewWord: String? = null,
+    pcOnline: Boolean = false,
     onTogglePanel: (ActivePanel) -> Unit,
     onLongPressAgent: () -> Unit,
     onSuggestionClick: (SuggestionItem) -> Unit,
@@ -268,6 +275,17 @@ fun ActionBarStrip(
         ) {
             val starTint = if (activePanel == ActivePanel.AGENT_HUB) palette.onAccent else palette.actionKeySurface
             SparkleVectorIcon(tint = starTint, modifier = Modifier.size(18.dp))
+            // Small live dot: the PC hub answered, so agents and PC copy/paste will work.
+            if (pcOnline) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(5.dp)
+                        .size(6.dp)
+                        .background(starTint, CircleShape)
+                        .semantics { contentDescription = "PC connected" },
+                )
+            }
         }
 
         Box(
@@ -558,6 +576,19 @@ fun ActionBarStrip(
             }
         }
     }
+}
+
+/** Panels ease up into place instead of cutting in. The keyboard itself always returns instantly. */
+@Composable
+fun PanelGlide(panel: ActivePanel, content: @Composable () -> Unit) {
+    val shown = remember(panel) { Animatable(0f) }
+    LaunchedEffect(panel) { shown.animateTo(1f, tween(durationMillis = 170, easing = FastOutSlowInEasing)) }
+    Box(
+        Modifier.graphicsLayer {
+            alpha = shown.value
+            translationY = (1f - shown.value) * 18.dp.toPx()
+        },
+    ) { content() }
 }
 
 /** Places primary/autocorrect suggestion in the center slot (Gboard/iOS muscle memory). */
@@ -1712,6 +1743,9 @@ fun ClipboardPanel(
     palette: KeyboardPalette,
     store: ClipboardStore,
     onPaste: (String) -> Unit,
+    pcStatus: String? = null,
+    onPasteFromPc: (() -> Unit)? = null,
+    onSendToPc: ((String) -> Unit)? = null,
 ) {
     val clips = store.items
     Column(
@@ -1729,6 +1763,34 @@ fun ClipboardPanel(
             Text("CLIPBOARD", color = palette.actionKeySurface, fontWeight = FontWeight.Bold, fontSize = 13.sp, letterSpacing = 1.sp)
             TextButton(onClick = { store.clearUnpinned() }) {
                 Text("Clear unpinned", color = palette.keyHintText, fontSize = 12.sp)
+            }
+        }
+        if (onPasteFromPc != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Surface(
+                    color = palette.actionKeySurface,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.clickable(onClick = onPasteFromPc),
+                ) {
+                    Text(
+                        "Paste from PC",
+                        color = palette.actionKeyText,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+                    )
+                }
+                Text(
+                    pcStatus ?: "Tap \u201cto PC\u201d on a clip to send it over.",
+                    color = palette.keyHintText,
+                    fontSize = 12.sp,
+                    maxLines = 2,
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
         if (clips.isEmpty()) {
@@ -1758,6 +1820,15 @@ fun ClipboardPanel(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )
+                            if (onSendToPc != null) {
+                                Text(
+                                    text = "to PC",
+                                    color = palette.actionKeySurface,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.clickable { onSendToPc(clip.text) }.padding(horizontal = 8.dp, vertical = 6.dp),
+                                )
+                            }
                             Text(
                                 text = if (clip.pinned) "📌" else "📍",
                                 fontSize = 16.sp,

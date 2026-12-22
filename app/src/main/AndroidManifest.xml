@@ -31,6 +31,9 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.CornerstoneKeyboard">
 
+        <!-- Lets this PC measure the optimised build over USB. -->
+        <profileable android:shell="true" tools:targetApi="29" />
+
         <activity
             android:name=".settings.SettingsActivity"
             android:exported="true"
