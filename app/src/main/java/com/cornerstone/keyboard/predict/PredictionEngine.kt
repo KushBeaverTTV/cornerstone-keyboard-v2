@@ -427,6 +427,127 @@ class PredictionEngine {
         }
     }
 
+    /**
+     * Continuous Bayesian next-letter probability prior in [0f, 1f] for dynamic key hitbox expansion.
+     * Combines prefix-bucket frequency mass with bigram context when starting a new word.
+     * Returns 0f only when a non-empty prefix + candidate is definitively unattested in the bucket.
+     */
+    fun nextLetterProbability(prefix: String, candidate: Char, previousWord: String? = null): Float {
+        val c = candidate.lowercaseChar()
+        if (c !in 'a'..'z') return 0.5f
+        val prevLower = previousWord?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val lowerPrefix = prefix.lowercase()
+        if (lowerPrefix.isEmpty()) {
+            if (prevLower == null) return 0.5f
+            val followers = topBigramFollowerEntries(prevLower)
+            if (followers.isEmpty()) return 0.5f
+            val best = followers.firstOrNull { it.lower.startsWith(c) } ?: return 0.22f
+            val rankBonus = (1.0 - (followers.indexOf(best) * 0.06)).coerceIn(0.45, 1.0)
+            return (0.45 + 0.55 * rankBonus).toFloat().coerceIn(0.22f, 1.0f)
+        }
+        val extended = lowerPrefix + c
+        val bucketKey = if (extended.length >= 2) extended.substring(0, 2) else extended.substring(0, 1)
+        return synchronized(this) {
+            if (bucketsDirty) return@synchronized 0.5f
+            val exact = entriesByLower[extended]
+            var bestLog = if (exact != null && exact.lower !in blacklist) {
+                exact.logFreq + 2.5 + contextBoostFor(exact.lower, prevLower) * 1.4
+            } else {
+                -1.0
+            }
+            val bucket = prefixBuckets[bucketKey]
+            if (bucket != null) {
+                val scanLimit = min(bucket.size, 320)
+                var found = 0
+                for (i in 0 until scanLimit) {
+                    val e = bucket[i]
+                    if (e.lower.startsWith(extended) && e.lower !in blacklist) {
+                        val score = e.logFreq + contextBoostFor(e.lower, prevLower) * 1.2
+                        if (score > bestLog) bestLog = score
+                        if (++found >= 6) break
+                    }
+                }
+                if (bestLog < 0.0 && bucket.size > scanLimit) {
+                    // Fail-open slightly for deep buckets so rare words are never blocked.
+                    return@synchronized 0.12f
+                }
+            } else if (bestLog < 0.0) {
+                return@synchronized 0f
+            }
+            if (bestLog < 0.0) 0f else (bestLog / 23.0).toFloat().coerceIn(0.08f, 1.0f)
+        }
+    }
+
+    /**
+     * Look-back error recovery: right after a non-autocorrected word commits on Space,
+     * returns a single high-confidence 1-tap repair suggestion if the committed word looks
+     * like an unfixed typo or a glaring bigram slip (e.g., "stoer" -> "store", "came form" -> "from").
+     */
+    fun findLookBackSuggestion(previousWord: String?, committedWord: String): String? {
+        val clean = committedWord.trim()
+        if (clean.length < 2 || clean.length > 24) return null
+        if (!clean.all { it.isLetter() || it == '\'' }) return null
+        if (shouldPreserveTypedForm(clean)) return null
+        val lower = clean.lowercase()
+        if (lower in blacklist || lower in PROTECTED_AMBIGUOUS_WORDS) return null
+        if (isPersonalWord(lower) || isLearnedWord(lower)) return null
+
+        val prevLower = previousWord?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val exactEntry = synchronized(this) {
+            if (bucketsDirty) sortDirtyBucketsLocked()
+            entriesByLower[lower]
+        }
+        val isKnownExact = exactEntry != null && lower !in blacklist
+
+        if (!isKnownExact) {
+            resolveDirectShortcut(lower, prevLower)?.let { shortcut ->
+                if (!shortcut.equals(clean, ignoreCase = true) && shortcut.lowercase() !in blacklist) {
+                    return shortcut
+                }
+            }
+            val fuzzy = findFuzzyMatches(
+                lowerInput = lower,
+                maxEditDist = if (lower.length <= 3) 1.15 else 1.45,
+                limit = 1,
+                prev = prevLower,
+                symSpellOnly = true,
+            ).firstOrNull()
+            if (fuzzy != null && fuzzy.entry.frequency >= 15_000L && !fuzzy.entry.lower.equals(lower, ignoreCase = true)) {
+                return fuzzy.entry.word
+            }
+            val split = if (lower.length >= 4) findSplitCorrection(lower) else null
+            if (split != null && split.strong) {
+                return "${split.first} ${split.second}"
+            }
+            return null
+        }
+
+        // Known exact word: only offer a look-back chip if it has zero bigram support after previousWord
+        // AND a tight 1-edit neighbor has massive frequency or strong bigram support.
+        val exactFreq = exactEntry.frequency
+        val exactBigram = if (prevLower != null) bigramCountFor(prevLower, lower) else 0L
+        if (exactBigram > 0L) return null
+
+        val fuzzy = findFuzzyMatches(
+            lowerInput = lower,
+            maxEditDist = 0.72,
+            limit = 2,
+            prev = prevLower,
+            symSpellOnly = true,
+        ).firstOrNull() ?: return null
+
+        if (fuzzy.entry.lower == lower) return null
+        val isRareOverride = exactFreq < RARE_WORD_THRESHOLD &&
+            fuzzy.entry.lower.length == lower.length &&
+            fuzzy.distance <= 0.62 &&
+            fuzzy.entry.frequency >= (exactFreq * 40L).coerceAtLeast(60_000L)
+        val isBigramOverride = prevLower != null &&
+            fuzzy.distance <= 0.68 &&
+            bigramCountFor(prevLower, fuzzy.entry.lower) >= 10_000_000L &&
+            fuzzy.entry.frequency >= exactFreq / 2
+        return if (isRareOverride || isBigramOverride) fuzzy.entry.word else null
+    }
+
     fun learnedWordBoostFor(lower: String): Double = synchronized(this) {
         val count = learnedUnigrams[lower] ?: 0
         if (count <= 0) 0.0 else (ln(1.0 + count.toDouble()) * 0.032).coerceAtMost(0.10)

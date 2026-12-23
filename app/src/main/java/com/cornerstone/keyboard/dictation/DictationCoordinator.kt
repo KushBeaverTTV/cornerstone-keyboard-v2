@@ -44,6 +44,8 @@ sealed class DictationUiState {
         val message: String,
         val actionLabel: String? = null,
         val actionKind: BannerAction = BannerAction.NONE,
+        val secondaryActionLabel: String? = null,
+        val secondaryActionKind: BannerAction = BannerAction.NONE,
     ) : DictationUiState()
 }
 
@@ -141,6 +143,7 @@ class DictationCoordinator(
     private var pcRecordingJob: Job? = null
     private var activeInternalBackend: DictationBackendType? = null
     private val wisprSessions = WisprSessionController()
+    private var holdStartedAtMs: Long = 0L
     @Volatile
     private var pcRecordingActive: Boolean = false
     private var currentState: DictationUiState = DictationUiState.Idle
@@ -208,6 +211,38 @@ class DictationCoordinator(
             DictationBackendType.ANDROID_SPEECH -> startAndroidSpeech()
             DictationBackendType.SYSTEM_VOICE_IME -> switchToSystemVoiceIme()
             DictationBackendType.PC_BRIDGE -> startPcBridgeRecording(settings)
+        }
+    }
+
+    /** Optional Hold-to-Talk press-down handler on the right-side Flow pill. */
+    fun onDictationHoldStart(settings: KeyboardSettings, isPrivateField: Boolean) {
+        holdStartedAtMs = clockMs()
+        if (currentState is DictationUiState.Listening || currentState is DictationUiState.Processing) return
+        onDictationButtonPressed(settings, isPrivateField)
+    }
+
+    /** Optional Hold-to-Talk release handler: cleanly finishes recording when released. */
+    fun onDictationHoldEnd(settings: KeyboardSettings, isPrivateField: Boolean) {
+        val heldMs = (clockMs() - holdStartedAtMs).coerceAtLeast(0L)
+        holdStartedAtMs = 0L
+        if (isPrivateField) return
+        if (currentState is DictationUiState.Listening) {
+            stopActiveInternalDictation(settings)
+            return
+        }
+        if (settings.dictationBackend == DictationBackendType.WISPR_FLOW &&
+            wisprSessions.isActive &&
+            settings.wisprLegacyBubbleTap &&
+            heldMs >= HOLD_TO_TALK_MIN_STOP_MS
+        ) {
+            if (WisprFlowBridge.stopLegacyBubbleIfVisible()) {
+                emitState(
+                    DictationUiState.ExternalActive(
+                        backendLabel = "Wispr Flow",
+                        message = "Wispr finishing — tap Type when ready",
+                    )
+                )
+            }
         }
     }
 
@@ -289,26 +324,39 @@ class DictationCoordinator(
                     message = "Wispr opened — finish setup there, then tap this banner to type",
                 )
             )
-            WisprTriggerResult.NotInstalled -> wisprTriggerFailed("Wispr Flow not installed")
+            WisprTriggerResult.NotInstalled -> wisprTriggerFailed("Wispr Flow not installed", settings)
             WisprTriggerResult.BridgeNotEnabled -> wisprTriggerFailed(
-                "Legacy Wispr Link is disconnected; enable it in Settings or use Android Voice",
+                "Legacy Wispr Link is disconnected; enable it in Settings or switch voice",
+                settings,
             )
             WisprTriggerResult.BubbleNotVisible -> wisprTriggerFailed(
-                "Wispr bubble is not visible; open Wispr or use Android Voice",
+                "Wispr bubble isn't visible right now",
+                settings,
             )
             is WisprTriggerResult.Failed -> wisprTriggerFailed(
                 "Wispr Flow could not start: ${result.reason}",
+                settings,
             )
         }
     }
 
-    private fun wisprTriggerFailed(message: String) {
+    private fun hasPcBridgeConfig(settings: KeyboardSettings): Boolean {
+        if (settings.pcDictationToken.isBlank()) return false
+        return (settings.pcDictationHosts + settings.pcDictationEndpoint)
+            .map { it.trim() }
+            .any { it.startsWith("http://") || it.startsWith("https://") }
+    }
+
+    private fun wisprTriggerFailed(message: String, settings: KeyboardSettings) {
         wisprSessions.onTriggerFailed()
+        val offerPc = hasPcBridgeConfig(settings)
         emitState(
             DictationUiState.StatusBanner(
                 message = message,
                 actionLabel = "Use Android Voice",
                 actionKind = BannerAction.USE_ANDROID_VOICE,
+                secondaryActionLabel = if (offerPc) "Use PC Voice" else null,
+                secondaryActionKind = if (offerPc) BannerAction.USE_PC_DICTATION else BannerAction.NONE,
             )
         )
     }
@@ -571,6 +619,7 @@ class DictationCoordinator(
 
     companion object {
         private const val TAG = "DictationCoordinator"
+        const val HOLD_TO_TALK_MIN_STOP_MS = 350L
 
         fun speechErrorMessage(error: Int): String = when (error) {
             SpeechRecognizer.ERROR_AUDIO -> "audio error"

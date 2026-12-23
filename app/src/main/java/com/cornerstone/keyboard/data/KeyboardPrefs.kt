@@ -109,6 +109,7 @@ data class KeyboardSettings(
     val activeLanguage: LanguageId = LanguageId.EN_US,
     val enabledLanguages: List<LanguageId> = listOf(LanguageId.EN_US),
     val showNumberRow: Boolean = true,
+    val autoCoverScreenProfile: Boolean = true,
     val showKeyHints: Boolean = true,
     val showKeyPreview: Boolean = true,
     val keyboardHeightScale: Float = 1.0f,
@@ -136,6 +137,8 @@ data class KeyboardSettings(
     val wisprCustomIntentAction: String = "",
     /** Optional, explicitly enabled legacy overlay gesture; not a verified Wispr API. */
     val wisprLegacyBubbleTap: Boolean = false,
+    /** Hold-to-talk mode on the right-side Flow button (press to talk, release to finish). */
+    val flowHoldToTalk: Boolean = false,
     val pcDictationEndpoint: String = BuildConfig.PC_DICTATION_ENDPOINT,
     val pcDictationHosts: List<String> = parseCsv(BuildConfig.PC_DICTATION_HOSTS),
     val pcDictationToken: String = BuildConfig.PC_DICTATION_TOKEN,
@@ -178,6 +181,7 @@ data class SettingsBackupPayload(
     val activeLanguage: String = LanguageId.EN_US.code,
     val enabledLanguages: List<String> = listOf(LanguageId.EN_US.code),
     val showNumberRow: Boolean = true,
+    val autoCoverScreenProfile: Boolean = true,
     val showKeyHints: Boolean = true,
     val showKeyPreview: Boolean = true,
     val keyboardHeightScale: Float = 1.0f,
@@ -199,6 +203,7 @@ data class SettingsBackupPayload(
     val backspaceSwipeDelete: Boolean = true,
     val dictationBackend: String = DictationBackendType.WISPR_FLOW.key,
     val wisprLegacyBubbleTap: Boolean = false,
+    val flowHoldToTalk: Boolean = false,
     val selectedAgentId: String = "kaori",
     val agentWholeField: Boolean = false,
     val aiFixEnabled: Boolean = true,
@@ -226,6 +231,7 @@ object SettingsBackupCodec {
             activeLanguage = settings.activeLanguage.code,
             enabledLanguages = settings.enabledLanguages.map { it.code },
             showNumberRow = settings.showNumberRow,
+            autoCoverScreenProfile = settings.autoCoverScreenProfile,
             showKeyHints = settings.showKeyHints,
             showKeyPreview = settings.showKeyPreview,
             keyboardHeightScale = settings.keyboardHeightScale,
@@ -247,6 +253,7 @@ object SettingsBackupCodec {
             backspaceSwipeDelete = settings.backspaceSwipeDelete,
             dictationBackend = settings.dictationBackend.key,
             wisprLegacyBubbleTap = settings.wisprLegacyBubbleTap,
+            flowHoldToTalk = settings.flowHoldToTalk,
             selectedAgentId = settings.selectedAgentId,
             agentWholeField = settings.agentWholeField,
             aiFixEnabled = settings.aiFixEnabled,
@@ -275,6 +282,7 @@ object PrefKeys {
     val ACTIVE_LANGUAGE = stringPreferencesKey("active_language")
     val ENABLED_LANGUAGES = stringPreferencesKey("enabled_languages")
     val SHOW_NUMBER_ROW = booleanPreferencesKey("show_number_row")
+    val AUTO_COVER_SCREEN_PROFILE = booleanPreferencesKey("auto_cover_screen_profile")
     val SHOW_KEY_HINTS = booleanPreferencesKey("show_key_hints")
     val SHOW_KEY_PREVIEW = booleanPreferencesKey("show_key_preview")
     val KEYBOARD_HEIGHT_SCALE = floatPreferencesKey("keyboard_height_scale")
@@ -301,6 +309,7 @@ object PrefKeys {
     val DICTATION_BACKEND = stringPreferencesKey("dictation_backend")
     val WISPR_CUSTOM_ACTION = stringPreferencesKey("wispr_custom_action")
     val WISPR_LEGACY_BUBBLE_TAP = booleanPreferencesKey("wispr_legacy_bubble_tap")
+    val FLOW_HOLD_TO_TALK = booleanPreferencesKey("flow_hold_to_talk")
     val PC_DICTATION_ENDPOINT = stringPreferencesKey("pc_dictation_endpoint")
     val PC_DICTATION_TOKEN = stringPreferencesKey("pc_dictation_token")
     val AGENT_HUB_ENDPOINT = stringPreferencesKey("agent_hub_endpoint")
@@ -359,6 +368,7 @@ class KeyboardPrefsStore(private val context: Context) {
             activeLanguage = activeLang,
             enabledLanguages = enabledLangs,
             showNumberRow = p[PrefKeys.SHOW_NUMBER_ROW] ?: true,
+            autoCoverScreenProfile = p[PrefKeys.AUTO_COVER_SCREEN_PROFILE] ?: true,
             showKeyHints = p[PrefKeys.SHOW_KEY_HINTS] ?: true,
             showKeyPreview = p[PrefKeys.SHOW_KEY_PREVIEW] ?: true,
             keyboardHeightScale = (p[PrefKeys.KEYBOARD_HEIGHT_SCALE] ?: 1.0f).coerceIn(0.8f, 1.35f),
@@ -385,6 +395,7 @@ class KeyboardPrefsStore(private val context: Context) {
             dictationBackend = DictationBackendType.fromKey(p[PrefKeys.DICTATION_BACKEND]),
             wisprCustomIntentAction = p[PrefKeys.WISPR_CUSTOM_ACTION].orEmpty(),
             wisprLegacyBubbleTap = p[PrefKeys.WISPR_LEGACY_BUBBLE_TAP] ?: false,
+            flowHoldToTalk = p[PrefKeys.FLOW_HOLD_TO_TALK] ?: false,
             pcDictationEndpoint = pcEndpoint,
             pcDictationHosts = pcHosts,
             pcDictationToken = p[PrefKeys.PC_DICTATION_TOKEN]?.ifBlank { BuildConfig.PC_DICTATION_TOKEN }
@@ -432,6 +443,7 @@ class KeyboardPrefsStore(private val context: Context) {
             p[PrefKeys.ACTIVE_LANGUAGE] = payload.activeLanguage
             p[PrefKeys.ENABLED_LANGUAGES] = payload.enabledLanguages.joinToString(",")
             p[PrefKeys.SHOW_NUMBER_ROW] = payload.showNumberRow
+            p[PrefKeys.AUTO_COVER_SCREEN_PROFILE] = payload.autoCoverScreenProfile
             p[PrefKeys.SHOW_KEY_HINTS] = payload.showKeyHints
             p[PrefKeys.SHOW_KEY_PREVIEW] = payload.showKeyPreview
             p[PrefKeys.KEYBOARD_HEIGHT_SCALE] = payload.keyboardHeightScale.coerceIn(0.8f, 1.35f)
@@ -453,6 +465,7 @@ class KeyboardPrefsStore(private val context: Context) {
             p[PrefKeys.BACKSPACE_SWIPE_DELETE] = payload.backspaceSwipeDelete
             p[PrefKeys.DICTATION_BACKEND] = payload.dictationBackend
             p[PrefKeys.WISPR_LEGACY_BUBBLE_TAP] = payload.wisprLegacyBubbleTap
+            p[PrefKeys.FLOW_HOLD_TO_TALK] = payload.flowHoldToTalk
             p[PrefKeys.SELECTED_AGENT_ID] = payload.selectedAgentId
             p[PrefKeys.AGENT_WHOLE_FIELD] = payload.agentWholeField
             p[PrefKeys.AI_FIX_ENABLED] = payload.aiFixEnabled

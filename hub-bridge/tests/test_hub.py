@@ -95,5 +95,72 @@ class ClipTest(unittest.TestCase):
                 os.environ.pop("XDG_RUNTIME_DIR", None)
 
 
+class StreamTest(unittest.TestCase):
+    def setUp(self):
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), hub.make_handler(hub.HubState("tok", 0, [])))
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def test_health_advertises_streaming(self):
+        with urllib.request.urlopen(f"{self.base}/health", timeout=5) as r:
+            body = json.loads(r.read())
+            self.assertTrue(body.get("ok"))
+            self.assertTrue(body.get("streaming"))
+
+    def test_stream_requires_bearer_token(self):
+        req = urllib.request.Request(
+            f"{self.base}/agentkey/stream",
+            data=json.dumps({"text": "hi", "agent": "kaori"}).encode(),
+            headers={"Authorization": "Bearer wrong", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req, timeout=5)
+        self.assertEqual(ctx.exception.code, 401)
+        ctx.exception.close()
+
+    def test_stream_emits_deltas_and_final_done_frame(self):
+        orig = hub.dispatch_agent_stream
+        hub.dispatch_agent_stream = lambda agent, text: iter(["Hello ", "from ", agent, "!"])
+        try:
+            req = urllib.request.Request(
+                f"{self.base}/agentkey/stream",
+                data=json.dumps({"text": "say hi", "agent": "kaori"}).encode(),
+                headers={"Authorization": "Bearer tok", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                self.assertIn("text/event-stream", r.headers.get("Content-Type", ""))
+                lines = [ln.decode("utf-8").strip() for ln in r.read().splitlines() if ln.strip()]
+            events = [json.loads(ln[len("data:"):].strip()) for ln in lines if ln.startswith("data:")]
+            deltas = [ev["delta"] for ev in events if "delta" in ev]
+            dones = [ev for ev in events if ev.get("done") is True]
+            self.assertEqual(deltas, ["Hello ", "from ", "kaori", "!"])
+            self.assertEqual(len(dones), 1)
+            self.assertEqual(dones[0]["answer"], "Hello from kaori!")
+        finally:
+            hub.dispatch_agent_stream = orig
+
+    def test_claude_and_hermes_jsonl_extractors(self):
+        d1, f1, e1 = hub._extract_claude_stream_delta(
+            json.dumps({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hi "}}})
+        )
+        self.assertEqual((d1, f1, e1), ("Hi ", None, None))
+        d2, f2, e2 = hub._extract_claude_stream_delta(
+            json.dumps({"type": "result", "is_error": False, "result": "Hi there"})
+        )
+        self.assertEqual((d2, f2, e2), (None, "Hi there", None))
+
+        hd1, hf1, he1 = hub._extract_hermes_stream_delta(json.dumps({"type": "text", "text": "Yo "}))
+        self.assertEqual((hd1, hf1, he1), ("Yo ", None, None))
+        hd2, hf2, he2 = hub._extract_hermes_stream_delta(json.dumps({"type": "result", "exit_code": 0, "text": "Yo!"}))
+        self.assertEqual((hd2, hf2, he2), (None, "Yo!", None))
+
+
 if __name__ == "__main__":
     unittest.main()

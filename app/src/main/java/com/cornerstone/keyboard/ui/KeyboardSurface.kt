@@ -61,6 +61,7 @@ import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -128,6 +129,41 @@ private data class ActivePointer(
     var timerJob: Job? = null,
 )
 
+/** Foldable / cover-screen detection (e.g., Motorola Razr Plus 2025 outer display). */
+object FoldableLayoutProfile {
+    /**
+     * Detects compact outer cover screens (such as the Razr+ 2025 ~360-411dp square cover display)
+     * without misclassifying normal portrait phones (~800-980dp tall) or landscape mode.
+     */
+    fun isCoverScreen(screenWidthDp: Int, screenHeightDp: Int, isLandscape: Boolean): Boolean {
+        if (isLandscape) return false
+        if (screenWidthDp <= 0 || screenHeightDp <= 0) return false
+        return screenHeightDp <= 540 && screenWidthDp in 260..520
+    }
+
+    /** Exact height in dp of the key grid surface so overlay panels lock to this height (zero bounce). */
+    fun computeKeyGridHeightDp(
+        page: KeyboardPage,
+        rowCount: Int,
+        hasCompactNumberRow: Boolean,
+        heightScale: Float,
+        isLandscape: Boolean,
+        isCoverScreen: Boolean,
+    ): Float {
+        val factor = when {
+            isLandscape -> 0.76f
+            isCoverScreen -> 0.84f
+            else -> 1.0f
+        }
+        val baseHeight = when {
+            page == KeyboardPage.NUMPAD || page == KeyboardPage.PHONE -> 56f * rowCount + 14f
+            hasCompactNumberRow -> (38f + 53f * (rowCount - 1)) + 16f
+            else -> (56f * rowCount) + 14f
+        }
+        return baseHeight * factor * heightScale
+    }
+}
+
 /**
  * High-responsiveness, 120fps single-Canvas multi-touch keyboard surface.
  *
@@ -154,6 +190,8 @@ fun KeyboardSurface(
     onKeyGeometryChanged: (KeyGeometry) -> Unit = {},
     onSpacebarLongPress: () -> Unit = {},
     smartKeyHitBoostCheck: ((candidateChar: Char) -> Boolean)? = null,
+    smartKeyHitScore: ((candidateChar: Char) -> Float)? = null,
+    isCoverScreen: Boolean = false,
     onFloatingDrag: (deltaXFraction: Float, deltaLiftDp: Float) -> Unit = { _, _ -> },
     onModeChange: (KeyboardMode) -> Unit,
     onKeyTouchDownHaptic: (strong: Boolean) -> Unit,
@@ -229,8 +267,10 @@ fun KeyboardSurface(
                         onSwipePreview = onSwipePreview,
                         onKeyGeometryChanged = onKeyGeometryChanged,
                         smartKeyHitBoostCheck = smartKeyHitBoostCheck,
+                        smartKeyHitScore = smartKeyHitScore,
+                        isCoverScreen = isCoverScreen,
                         onKeyTouchDownHaptic = onKeyTouchDownHaptic,
-            onKeyTouchDownSound = onKeyTouchDownSound,
+                        onKeyTouchDownSound = onKeyTouchDownSound,
                         onGestureTickHaptic = onGestureTickHaptic,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -240,11 +280,12 @@ fun KeyboardSurface(
         return
     }
 
+    val effectiveBottomPad = if (isCoverScreen) settings.bottomPaddingDp.coerceAtMost(2f) else settings.bottomPaddingDp
     Row(
         modifier = modifier
             .fillMaxWidth()
             .background(palette.keyboardBackground)
-            .padding(bottom = settings.bottomPaddingDp.dp),
+            .padding(bottom = effectiveBottomPad.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (keyboardMode == KeyboardMode.ONE_HANDED_RIGHT) {
@@ -280,6 +321,8 @@ fun KeyboardSurface(
             onSwipePreview = onSwipePreview,
             onKeyGeometryChanged = onKeyGeometryChanged,
             smartKeyHitBoostCheck = smartKeyHitBoostCheck,
+            smartKeyHitScore = smartKeyHitScore,
+            isCoverScreen = isCoverScreen,
             onKeyTouchDownHaptic = onKeyTouchDownHaptic,
             onKeyTouchDownSound = onKeyTouchDownSound,
             onGestureTickHaptic = onGestureTickHaptic,
@@ -319,7 +362,17 @@ private fun OneHandedGutter(
                 .clickable(onClick = onExpand),
         ) {
             Box(contentAlignment = Alignment.Center) {
-                Text("⤢", color = palette.functionalKeyText, fontSize = 18.sp)
+                Canvas(modifier = Modifier.size(18.dp)) {
+                    val sw = 1.7.dp.toPx()
+                    val p = size.width * 0.16f
+                    val e = size.width - p
+                    val arm = size.width * 0.28f
+                    drawLine(palette.functionalKeyText, Offset(p, e), Offset(e, p), sw, cap = StrokeCap.Round)
+                    drawLine(palette.functionalKeyText, Offset(e - arm, p), Offset(e, p), sw, cap = StrokeCap.Round)
+                    drawLine(palette.functionalKeyText, Offset(e, p), Offset(e, p + arm), sw, cap = StrokeCap.Round)
+                    drawLine(palette.functionalKeyText, Offset(p, e - arm), Offset(p, e), sw, cap = StrokeCap.Round)
+                    drawLine(palette.functionalKeyText, Offset(p, e), Offset(p + arm, e), sw, cap = StrokeCap.Round)
+                }
             }
         }
         Surface(
@@ -330,11 +383,21 @@ private fun OneHandedGutter(
                 .clickable(onClick = onSwapSide),
         ) {
             Box(contentAlignment = Alignment.Center) {
-                Text(
-                    if (isOnLeftGutter) "←" else "→",
-                    color = palette.functionalKeyText,
-                    fontSize = 18.sp,
-                )
+                Canvas(modifier = Modifier.size(18.dp)) {
+                    val sw = 1.8.dp.toPx()
+                    val cy = size.height / 2f
+                    val left = size.width * 0.18f
+                    val right = size.width * 0.82f
+                    val head = size.width * 0.24f
+                    drawLine(palette.functionalKeyText, Offset(left, cy), Offset(right, cy), sw, cap = StrokeCap.Round)
+                    if (isOnLeftGutter) {
+                        drawLine(palette.functionalKeyText, Offset(left + head, cy - head), Offset(left, cy), sw, cap = StrokeCap.Round)
+                        drawLine(palette.functionalKeyText, Offset(left + head, cy + head), Offset(left, cy), sw, cap = StrokeCap.Round)
+                    } else {
+                        drawLine(palette.functionalKeyText, Offset(right - head, cy - head), Offset(right, cy), sw, cap = StrokeCap.Round)
+                        drawLine(palette.functionalKeyText, Offset(right - head, cy + head), Offset(right, cy), sw, cap = StrokeCap.Round)
+                    }
+                }
             }
         }
     }
@@ -360,6 +423,8 @@ private fun KeyGridSurface(
     onSwipePreview: (List<SwipePoint>, List<NormalizedKeyCenter>) -> Unit,
     onKeyGeometryChanged: (KeyGeometry) -> Unit,
     smartKeyHitBoostCheck: ((Char) -> Boolean)?,
+    smartKeyHitScore: ((Char) -> Float)?,
+    isCoverScreen: Boolean,
     onKeyTouchDownHaptic: (Boolean) -> Unit,
     onKeyTouchDownSound: (KeyRole) -> Unit,
     onGestureTickHaptic: () -> Unit,
@@ -380,6 +445,7 @@ private fun KeyGridSurface(
     val currentOnSwipeFinished by rememberUpdatedState(onSwipeFinished)
     val currentOnSwipePreview by rememberUpdatedState(onSwipePreview)
     val currentSmartBoost by rememberUpdatedState(smartKeyHitBoostCheck)
+    val currentSmartScore by rememberUpdatedState(smartKeyHitScore)
     val currentOnDownHaptic by rememberUpdatedState(onKeyTouchDownHaptic)
     val currentOnDownSound by rememberUpdatedState(onKeyTouchDownSound)
     val currentOnTickHaptic by rememberUpdatedState(onGestureTickHaptic)
@@ -389,17 +455,18 @@ private fun KeyGridSurface(
         layout.rows.firstOrNull()?.keys?.all { it.role == KeyRole.NUMBER } == true
 
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-    val landscapeFactor = if (isLandscape) 0.76f else 1.0f
 
     // Proportional row heights: number row is ~72% height (Gboard proportion), letter rows stay tall & comfy,
-    // and landscape compacts gracefully so the text field remains visible above the keyboard.
-    val totalHeightDp = remember(layout.page, layout.rows.size, hasCompactNumberRow, settings.keyboardHeightScale, landscapeFactor) {
-        val baseHeight = when {
-            layout.page == KeyboardPage.NUMPAD || layout.page == KeyboardPage.PHONE -> 56f * layout.rows.size + 14f
-            hasCompactNumberRow -> (38f + 53f * (layout.rows.size - 1)) + 16f
-            else -> (56f * layout.rows.size) + 14f
-        }
-        (baseHeight * landscapeFactor * settings.keyboardHeightScale).dp
+    // cover screens compact cleanly for 1-thumb typing, and landscape leaves text field headroom.
+    val totalHeightDp = remember(layout.page, layout.rows.size, hasCompactNumberRow, settings.keyboardHeightScale, isLandscape, isCoverScreen) {
+        FoldableLayoutProfile.computeKeyGridHeightDp(
+            page = layout.page,
+            rowCount = layout.rows.size,
+            hasCompactNumberRow = hasCompactNumberRow,
+            heightScale = settings.keyboardHeightScale,
+            isLandscape = isLandscape,
+            isCoverScreen = isCoverScreen,
+        ).dp
     }
 
     // Everything that moves lives in plain objects and is read only while drawing, so a key press
@@ -613,6 +680,7 @@ private fun KeyGridSurface(
                                 pos = hitPos,
                                 fallbackKey = track.key,
                                 boostCheck = if (currentSettings.smartKeyHitBoost) currentSmartBoost else null,
+                                probScore = if (currentSettings.smartKeyHitBoost) currentSmartScore else null,
                                 touchModel = touchModel,
                             )
                         } else {
@@ -975,7 +1043,7 @@ private fun KeyGridSurface(
                                         }
                                         PointerMode.SWIPE -> {
                                             val nowMs = System.currentTimeMillis()
-                                            if (nowMs - track.lastPreviewSentMs >= 32L) {
+                                            if (nowMs - track.lastPreviewSentMs >= 72L) {
                                                 track.lastPreviewSentMs = nowMs
                                                 currentOnSwipePreview(
                                                     track.tracker.toNormalizedSwipePoints(boardWidthPx, boardHeightPx),
@@ -1545,25 +1613,55 @@ private fun computePositionedKeys(
     return result
 }
 
+/**
+ * Pure Bayesian decision rule for borderline letter taps straddling two adjacent keys.
+ * Deep center taps always trust the raw key; seam taps smoothly shift to the neighbor
+ * when language probability overwhelmingly favors it (or when raw forms an impossible prefix).
+ */
+internal fun shouldPreferBayesianNeighbor(
+    distToRawCenter: Float,
+    rawKeyWidth: Float,
+    dxFrac: Float,
+    distToNeighbor: Float,
+    rawScore: Float,
+    neighborScore: Float,
+): Boolean {
+    if (distToRawCenter <= rawKeyWidth * 0.36f) return false
+    if (dxFrac < 0.54f) return false
+    val distRatio = distToNeighbor / distToRawCenter.coerceAtLeast(1f)
+    if (distRatio > 1.15f) return false
+    // 1. Raw character forms an invalid prefix while adjacent neighbor is valid.
+    if (rawScore <= 0.001f && neighborScore > 0.05f && distRatio <= 1.12f) return true
+    // 2. Continuous Bayesian expansion right on the seam: neighbor is massively more probable.
+    return dxFrac >= 0.66f &&
+        distRatio <= 1.06f &&
+        neighborScore >= 0.55f &&
+        (neighborScore - rawScore) >= 0.28f
+}
+
 private fun findSmartKey(
     keys: List<PositionedKey>,
     pos: Offset,
     fallbackKey: PositionedKey,
     boostCheck: ((Char) -> Boolean)?,
+    probScore: ((Char) -> Float)? = null,
     touchModel: TouchModel,
 ): PositionedKey {
     val raw = findNearestKey(keys, pos, touchModel) ?: return fallbackKey
     if (raw.spec.role != KeyRole.LETTER) return fallbackKey
-    if (boostCheck == null || raw.spec.output.length != 1) return raw
+    if ((boostCheck == null && probScore == null) || raw.spec.output.length != 1) return raw
     val rawChar = raw.spec.output[0].lowercaseChar()
-    if (boostCheck(rawChar)) return raw
 
     val rawCenter = learnedCenterOf(raw, touchModel)
     val distToRawCenter = hypot(pos.x - rawCenter.x, pos.y - rawCenter.y)
     if (distToRawCenter <= raw.rect.width * 0.36f) return raw
 
     val dxFrac = abs(pos.x - rawCenter.x) / (raw.rect.width / 2f).coerceAtLeast(1f)
-    if (dxFrac < 0.58f) return raw
+    if (dxFrac < 0.54f) return raw
+
+    val rawScore = probScore?.invoke(rawChar) ?: if (boostCheck?.invoke(rawChar) != false) 0.5f else 0f
+    // If only binary boostCheck is active and raw is valid, short-circuit immediately.
+    if (probScore == null && rawScore > 0.001f) return raw
 
     val neighbor = keys
         .filter { it.spec.id != raw.spec.id && it.spec.role == KeyRole.LETTER && it.spec.output.length == 1 }
@@ -1574,8 +1672,18 @@ private fun findSmartKey(
 
     val neighborCenter = learnedCenterOf(neighbor, touchModel)
     val distToNeighbor = hypot(pos.x - neighborCenter.x, pos.y - neighborCenter.y)
-    // Only boost when the tap is practically straddling the border between raw and neighbor
-    if (distToNeighbor <= distToRawCenter * 1.12f && boostCheck(neighbor.spec.output[0].lowercaseChar())) {
+    val neighborChar = neighbor.spec.output[0].lowercaseChar()
+    val neighborScore = probScore?.invoke(neighborChar) ?: if (boostCheck?.invoke(neighborChar) == true) 0.6f else 0f
+
+    if (shouldPreferBayesianNeighbor(
+            distToRawCenter = distToRawCenter,
+            rawKeyWidth = raw.rect.width,
+            dxFrac = dxFrac,
+            distToNeighbor = distToNeighbor,
+            rawScore = rawScore,
+            neighborScore = neighborScore,
+        )
+    ) {
         return neighbor
     }
     return raw

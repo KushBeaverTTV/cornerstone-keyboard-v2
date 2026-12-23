@@ -47,6 +47,8 @@ enum class UndoKind {
     DOUBLE_SPACE,
     SWIPE_COMMIT,
     SUGGESTION_PICK,
+    LOOK_BACK_FIX,
+    INLINE_AGENT,
 }
 
 data class InputSnapshot(
@@ -468,6 +470,65 @@ class InputController(
         val text = snapshot.lastDeletedText ?: return false
         bridge.commitText(text, 1)
         snapshot = snapshot.copy(canUndoSwipeDelete = false, lastDeletedText = null)
+        return true
+    }
+
+    /**
+     * One-tap look-back error recovery: safely replaces [wrongWord] + [trailingSep] directly
+     * before the cursor with [replacementWord] (preserving original casing) and arms 1-tap Backspace undo.
+     */
+    fun applyLookBackFix(
+        wrongWord: String,
+        replacementWord: String,
+        trailingSep: String,
+        bridge: InputBridge,
+        settings: KeyboardSettings,
+        onWordCommitted: (String) -> Unit = {},
+    ): Boolean {
+        if (snapshot.isPrivateField || snapshot.composingWord.isNotEmpty()) return false
+        if (wrongWord.isBlank() || replacementWord.isBlank()) return false
+        val target = wrongWord + trailingSep
+        val before = bridge.getTextBeforeCursor(target.length + 4)
+        if (!before.endsWith(target)) return false
+        val cased = applyCasingFromOriginal(replacementWord, wrongWord, ShiftState.OFF)
+        val committed = cased + trailingSep
+        bridge.deleteSurroundingText(target.length, 0)
+        bridge.commitText(committed, 1)
+        pendingUndo = PendingUndoReplacement(
+            committedText = committed,
+            originalText = target,
+            restoreComposing = false,
+            kind = UndoKind.LOOK_BACK_FIX,
+        )
+        onWordCommitted(cased)
+        val nextShift = computeAutoShift(bridge, snapshot.fieldContext, settings.autoCapitalize, snapshot.shiftState)
+        snapshot = snapshot.copy(composingWord = "", shiftState = nextShift)
+        return true
+    }
+
+    /**
+     * Inline `@agent prompt` replacement: verifies the exact trigger text right before the cursor,
+     * swaps it cleanly in code points, and arms 1-tap Backspace undo back to the original `@agent ...` text.
+     */
+    fun applyInlineAgentReplace(
+        triggerSuffix: String,
+        answer: String,
+        bridge: InputBridge,
+    ): Boolean {
+        if (snapshot.isPrivateField || triggerSuffix.isBlank() || answer.isBlank()) return false
+        finishComposition(bridge)
+        val before = bridge.getTextBeforeCursor(triggerSuffix.length + 8)
+        if (!before.endsWith(triggerSuffix)) return false
+        val codePoints = triggerSuffix.codePointCount(0, triggerSuffix.length)
+        bridge.deleteSurroundingTextInCodePoints(codePoints, 0)
+        bridge.commitText(answer, 1)
+        pendingUndo = PendingUndoReplacement(
+            committedText = answer,
+            originalText = triggerSuffix,
+            restoreComposing = false,
+            kind = UndoKind.INLINE_AGENT,
+        )
+        snapshot = snapshot.copy(composingWord = "")
         return true
     }
 

@@ -32,11 +32,17 @@ import com.cornerstone.keyboard.predict.KeyGeometry
 import com.cornerstone.keyboard.predict.SuggestionItem
 import com.cornerstone.keyboard.predict.TouchModel
 import com.cornerstone.keyboard.theme.ThemeEngine
+import com.cornerstone.keyboard.agent.InlineAgentMatch
 import com.cornerstone.keyboard.dictation.DictationUiState
+import com.cornerstone.keyboard.dictation.WisprOverlayState
+import com.cornerstone.keyboard.features.ClipboardItem
 import com.cornerstone.keyboard.ui.ActionBarStrip
 import com.cornerstone.keyboard.ui.ActivePanel
 import com.cornerstone.keyboard.ui.ClipboardPanel
+import com.cornerstone.keyboard.ui.InlineAgentStreamUi
 import com.cornerstone.keyboard.ui.KeyboardSurface
+import com.cornerstone.keyboard.ui.LookBackFixUi
+import com.cornerstone.keyboard.ui.MoreToolsPanel
 import com.cornerstone.keyboard.ui.PanelGlide
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -63,34 +69,55 @@ class KeyboardSurfaceRenderTest {
     private var recompositions = 0
     private var palette by mutableStateOf(ThemeEngine.cornerstoneNightPalette())
     private var clipboard by mutableStateOf(false)
+    private var moreTools by mutableStateOf(false)
+    private var isCover by mutableStateOf(false)
+    private var quickPasteItem by mutableStateOf<ClipboardItem?>(null)
+    private var inlineMatch by mutableStateOf<InlineAgentMatch?>(null)
+    private var inlineStream by mutableStateOf<InlineAgentStreamUi?>(null)
+    private var lookBack by mutableStateOf<LookBackFixUi?>(null)
+    private var stripSuggestions by mutableStateOf(listOf(SuggestionItem("tonight"), SuggestionItem("the"), SuggestionItem("tomorrow")))
     private var settings by mutableStateOf(KeyboardSettings())
 
     @Before
     fun show() {
         rule.mainClock.autoAdvance = false
-        val layout = KeyboardLayouts.build(
-            LayoutId.QWERTY, LanguageId.EN_US, false, KeyboardPage.ALPHA, true, FieldContext.NORMAL, ImeActionKind.SEND,
-        )
         val touch = TouchModel()
         rule.setContent {
+            val layout = remember(isCover) {
+                KeyboardLayouts.build(
+                    LayoutId.QWERTY, LanguageId.EN_US, false, KeyboardPage.ALPHA, !isCover, FieldContext.NORMAL, ImeActionKind.SEND,
+                )
+            }
             Column(Modifier.fillMaxWidth().background(palette.keyboardBackground)) {
                 ActionBarStrip(
-                    activePanel = ActivePanel.KEYBOARD, palette = palette, settings = settings,
-                    suggestions = listOf(SuggestionItem("tonight"), SuggestionItem("the"), SuggestionItem("tomorrow")),
-                    inlineAutofillViews = emptyList(), quickPaste = null, canUndoDelete = false, pendingAiFix = null,
-                    aiFixBusy = false, dictationState = DictationUiState.Idle, isPrivateField = false, pcOnline = true,
+                    activePanel = when {
+                        moreTools -> ActivePanel.MORE_TOOLS
+                        clipboard -> ActivePanel.CLIPBOARD
+                        else -> ActivePanel.KEYBOARD
+                    },
+                    palette = palette, settings = settings,
+                    suggestions = stripSuggestions,
+                    inlineAutofillViews = emptyList(), quickPaste = quickPasteItem, canUndoDelete = false, pendingAiFix = null,
+                    aiFixBusy = false, dictationState = DictationUiState.Idle, isPrivateField = false,
+                    pcOnline = true, pcPaired = true, isCoverScreen = isCover,
+                    wisprOverlayState = WisprOverlayState.READY,
+                    lookBackFix = lookBack, inlineAgentMatch = inlineMatch, inlineAgentStream = inlineStream,
                     onTogglePanel = {}, onLongPressAgent = {}, onSuggestionClick = {}, onQuickPasteClick = {},
                     onUndoDeleteClick = {}, onAiFixClick = {}, onDictationPress = {}, onDictationLongPress = {},
                     onBannerAction = {}, onDismissBanner = {},
                 )
-                if (clipboard) {
+                if (moreTools) {
+                    PanelGlide(ActivePanel.MORE_TOOLS) {
+                        MoreToolsPanel(palette, incognitoOn = false, onSelectPanel = {}, onToggleIncognito = {}, onOpenSettings = {})
+                    }
+                } else if (clipboard) {
                     val store = remember { ClipboardStore(rule.activity) { false }.apply { addClip("Meet at 7?"); addClip("https://example.com/tickets") } }
                     PanelGlide(ActivePanel.CLIPBOARD) {
                         ClipboardPanel(palette, store, onPaste = {}, onPasteFromPc = {}, onSendToPc = {})
                     }
                 } else KeyboardSurface(
                     layout = layout, shiftState = ShiftState.OFF, imeAction = ImeActionKind.SEND, settings = settings,
-                    palette = palette, touchModel = touch,
+                    palette = palette, touchModel = touch, isCoverScreen = isCover,
                     onKeyPress = { key, _ -> typed += key.output.ifEmpty { key.role.name } },
                     onPopupPick = {}, onShiftLongPress = {}, onSpacebarCursorDelta = {}, onBackspaceRepeat = {},
                     onBackspaceSwipeWord = {}, onSwipeFinished = { p, _, _ -> swipes += p.size },
@@ -127,7 +154,7 @@ class KeyboardSurfaceRenderTest {
         rule.waitForIdle()
         rule.mainClock.advanceTimeBy(100)
         rule.waitForIdle()
-        if (!clipboard) assertTrue("change reached the keyboard", recompositions > before)
+        if (!clipboard && !moreTools) assertTrue("change reached the keyboard", recompositions > before)
     }
 
     private fun changed(a: Bitmap, b: Bitmap): Int {
@@ -225,5 +252,59 @@ class KeyboardSurfaceRenderTest {
         rule.onNodeWithTag("keys").performTouchInput { down(key('g')) }
         rule.mainClock.advanceTimeByFrame()
         assertTrue(changed(glowing, shot("8-no-glow")) > 50)
+    }
+
+    @Test
+    fun fivePillarsVisualShowcaseRendersCleanly() {
+        // 1. Monochrome vector More Tools panel
+        rule.runOnIdle { moreTools = true }
+        rule.waitForIdle()
+        rule.mainClock.advanceTimeBy(300)
+        shot("13-more-tools-vectors")
+
+        // 2. Inline @kaori chip on ActionBar
+        rule.runOnIdle {
+            moreTools = false
+            inlineMatch = InlineAgentMatch("kaori", "Kaori", "draft a quick reply", "@kaori draft a quick reply")
+        }
+        rule.waitForIdle()
+        rule.mainClock.advanceTimeBy(100)
+        shot("14-inline-agent-chip")
+
+        // 3. Ambient Clipboard Reply + Sum chips
+        rule.runOnIdle {
+            inlineMatch = null
+            stripSuggestions = emptyList()
+            quickPasteItem = ClipboardItem(1L, "Hey are we still on for dinner at 7 tonight or did plans change?")
+        }
+        rule.waitForIdle()
+        rule.mainClock.advanceTimeBy(100)
+        shot("15-ambient-clip-reply")
+
+        // 4. Inline SSE streaming bar with Replace button
+        rule.runOnIdle {
+            quickPasteItem = null
+            inlineStream = InlineAgentStreamUi(
+                agentId = "kaori",
+                agentName = "Kaori",
+                streaming = false,
+                text = "Still on for 7, see you there!",
+                replaceTrigger = "@kaori draft a quick reply",
+            )
+        }
+        rule.waitForIdle()
+        rule.mainClock.advanceTimeBy(100)
+        shot("16-inline-stream-bar")
+
+        // 5. Razr cover-screen compact 4-row profile
+        rule.runOnIdle {
+            inlineStream = null
+            lookBack = LookBackFixUi("stoer", "store", " ")
+            stripSuggestions = listOf(SuggestionItem("tonight"), SuggestionItem("soon"))
+            isCover = true
+        }
+        rule.waitForIdle()
+        rule.mainClock.advanceTimeBy(100)
+        shot("17-cover-screen-compact")
     }
 }

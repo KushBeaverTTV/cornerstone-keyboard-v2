@@ -16,6 +16,16 @@ import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/** Live observed state of Wispr Flow's floating overlay (when the optional Accessibility bridge is active). */
+enum class WisprOverlayState {
+    HIDDEN,
+    READY,
+    LISTENING,
+}
 
 sealed class WisprTriggerResult {
     data class Triggered(
@@ -63,14 +73,16 @@ class CornerstoneWisprBridgeService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        refreshOverlayState()
         Log.i(TAG, "Cornerstone Wispr Link connected (legacy mode)")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event?.packageName?.toString() == WISPR_PACKAGE) {
-            findWisprBubbleWindow()?.let { match ->
-                if (!match.bounds.isEmpty) lastBubbleBounds = Rect(match.bounds)
-            }
+        val pkg = event?.packageName?.toString()
+        if (pkg == WISPR_PACKAGE || event?.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+            event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        ) {
+            refreshOverlayState()
         }
     }
 
@@ -78,13 +90,78 @@ class CornerstoneWisprBridgeService : AccessibilityService() {
 
     override fun onUnbind(intent: Intent?): Boolean {
         if (instance === this) instance = null
+        _overlayState.value = WisprOverlayState.HIDDEN
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         if (instance === this) instance = null
         lastBubbleBounds = null
+        _overlayState.value = WisprOverlayState.HIDDEN
         super.onDestroy()
+    }
+
+    fun refreshOverlayState(): WisprOverlayState {
+        val allWindows: List<AccessibilityWindowInfo> = try {
+            windows ?: emptyList()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        val screenW = resources.displayMetrics.widthPixels.coerceAtLeast(360)
+        var hasCompactBubble = false
+        var hasExpandedRecordingBar = false
+        var hasActiveListeningDesc = false
+        var compactBounds: Rect? = null
+
+        for (win in allWindows) {
+            val root = win.root ?: continue
+            if (root.packageName?.toString() != WISPR_PACKAGE) continue
+            val bounds = Rect()
+            win.getBoundsInScreen(bounds)
+            if (bounds.isEmpty || bounds.width() < 24 || bounds.height() < 24) continue
+
+            val isCompact = bounds.width() <= (screenW * 0.60f).toInt() &&
+                bounds.height() <= (screenW * 0.60f).toInt()
+            if (isCompact) {
+                hasCompactBubble = true
+                compactBounds = bounds
+            } else if (bounds.width() >= (screenW * 0.72f).toInt() && bounds.height() in 60..(screenW * 0.60f).toInt()) {
+                hasExpandedRecordingBar = true
+            }
+            if (hasActiveListeningNode(root)) {
+                hasActiveListeningDesc = true
+            }
+        }
+        if (compactBounds != null && !compactBounds.isEmpty) {
+            lastBubbleBounds = Rect(compactBounds)
+        }
+        val next = classifyWisprOverlayState(hasCompactBubble, hasExpandedRecordingBar, hasActiveListeningDesc)
+        _overlayState.value = next
+        return next
+    }
+
+    private fun hasActiveListeningNode(root: AccessibilityNodeInfo): Boolean {
+        val stack = ArrayDeque<AccessibilityNodeInfo>()
+        stack.addLast(root)
+        var visited = 0
+        while (stack.isNotEmpty() && visited < 36) {
+            val node = stack.removeLast()
+            visited++
+            if (node.isVisibleToUser) {
+                val desc = ((node.contentDescription?.toString() ?: "") + " " +
+                    (node.text?.toString() ?: "")).lowercase()
+                if (desc.contains("listening") || desc.contains("recording") ||
+                    desc.contains("stop dictat") || desc.contains("stop record") ||
+                    desc.contains("cancel")
+                ) {
+                    return true
+                }
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { stack.addLast(it) }
+            }
+        }
+        return false
     }
 
     fun isWisprBubbleVisible(): Boolean = findWisprBubbleWindow() != null
@@ -210,7 +287,20 @@ class CornerstoneWisprBridgeService : AccessibilityService() {
         var instance: CornerstoneWisprBridgeService? = null
             private set
 
+        private val _overlayState = MutableStateFlow(WisprOverlayState.HIDDEN)
+        val overlayState: StateFlow<WisprOverlayState> = _overlayState.asStateFlow()
+
         fun isConnected(): Boolean = instance != null
+
+        fun classifyWisprOverlayState(
+            hasCompactBubble: Boolean,
+            hasExpandedRecordingBar: Boolean,
+            hasActiveListeningDesc: Boolean,
+        ): WisprOverlayState = when {
+            hasActiveListeningDesc || (hasCompactBubble && hasExpandedRecordingBar) -> WisprOverlayState.LISTENING
+            hasCompactBubble -> WisprOverlayState.READY
+            else -> WisprOverlayState.HIDDEN
+        }
     }
 }
 
@@ -328,6 +418,13 @@ object WisprFlowBridge {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         } ?: return false
         return tryStartActivity(context, launch)
+    }
+
+    /** Optional Hold-to-Talk stop tap when legacy bubble bridge is explicitly enabled. */
+    fun stopLegacyBubbleIfVisible(): Boolean {
+        val bridge = CornerstoneWisprBridgeService.instance ?: return false
+        if (!bridge.isWisprBubbleVisible()) return false
+        return bridge.triggerWisprBubbleNow() is WisprTriggerResult.Triggered
     }
 
     fun inspect(context: Context): WisprDiagnostics {

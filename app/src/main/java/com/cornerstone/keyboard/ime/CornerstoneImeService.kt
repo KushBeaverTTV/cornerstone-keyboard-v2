@@ -20,14 +20,18 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.core.view.inputmethod.EditorInfoCompat
 import androidx.core.view.inputmethod.InputConnectionCompat
@@ -50,11 +54,14 @@ import com.cornerstone.keyboard.agent.AgentThreadStore
 import com.cornerstone.keyboard.agent.AgentTurn
 import com.cornerstone.keyboard.agent.AiFixEngine
 import com.cornerstone.keyboard.agent.CustomAgentCodec
+import com.cornerstone.keyboard.agent.InlineAgentDetector
+import com.cornerstone.keyboard.agent.InlineAgentMatch
 import com.cornerstone.keyboard.data.DictationBackendType
 import com.cornerstone.keyboard.data.KeyboardPrefsStore
 import com.cornerstone.keyboard.data.KeyboardSettings
 import com.cornerstone.keyboard.data.PrefKeys
 import com.cornerstone.keyboard.dictation.BannerAction
+import com.cornerstone.keyboard.dictation.CornerstoneWisprBridgeService
 import com.cornerstone.keyboard.dictation.DictationCoordinator
 import com.cornerstone.keyboard.dictation.DictationUiState
 import com.cornerstone.keyboard.dictation.VoiceIntent
@@ -88,11 +95,14 @@ import com.cornerstone.keyboard.ui.ClipboardPanel
 import com.cornerstone.keyboard.ui.DeviceControlPanel
 import com.cornerstone.keyboard.ui.DictationQuickPickerPanel
 import com.cornerstone.keyboard.ui.EmojiPickerPanel
+import com.cornerstone.keyboard.ui.FoldableLayoutProfile
 import com.cornerstone.keyboard.ui.GifPickerPanel
+import com.cornerstone.keyboard.ui.InlineAgentStreamUi
 import com.cornerstone.keyboard.ui.InternalInputBanner
 import com.cornerstone.keyboard.ui.InternalInputRequest
 import com.cornerstone.keyboard.ui.KeyTapMeta
 import com.cornerstone.keyboard.ui.KeyboardSurface
+import com.cornerstone.keyboard.ui.LookBackFixUi
 import com.cornerstone.keyboard.ui.MoreToolsPanel
 import com.cornerstone.keyboard.ui.ResizeAndModePanel
 import com.cornerstone.keyboard.ui.TextEditPanel
@@ -163,6 +173,13 @@ class CornerstoneImeService :
     private var dictationState by mutableStateOf<DictationUiState>(DictationUiState.Idle)
     private var pendingAiFix by mutableStateOf<AiFixEngine.SentenceCapture?>(null)
     private var aiFixBusy by mutableStateOf(false)
+    private var pendingLookBackFix by mutableStateOf<LookBackFixUi?>(null)
+    private var inlineAgentMatch by mutableStateOf<InlineAgentMatch?>(null)
+    private var inlineAgentStream by mutableStateOf<InlineAgentStreamUi?>(null)
+    private var inlineAgentJob: Job? = null
+    private var lookBackJob: Job? = null
+    private var screenWidthDp by mutableIntStateOf(411)
+    private var screenHeightDp by mutableIntStateOf(891)
 
     // IME-native panel input routing (keeps live keyboard usable inside panels!)
     private var internalInputRequest by mutableStateOf<InternalInputRequest?>(null)
@@ -232,6 +249,15 @@ class CornerstoneImeService :
     private val smartKeyBoost: (Char) -> Boolean = { candidate ->
         val word = inputSnapshot.composingWord
         word.isEmpty() || internalInputRequest != null || predictionEngine.isValidPrefix(word + candidate)
+    }
+
+    /** Continuous Bayesian next-letter probability prior for seam hit-testing (zero per-tap allocs). */
+    private val smartKeyScore: (Char) -> Float = { candidate ->
+        if (internalInputRequest != null || inputSnapshot.isPrivateField || settings.incognitoMode) {
+            0.5f
+        } else {
+            predictionEngine.nextLetterProbability(inputSnapshot.composingWord, candidate, lastPreviousWord)
+        }
     }
 
     private fun isExternalWriteBlocked(): Boolean =
@@ -385,7 +411,7 @@ class CornerstoneImeService :
         if (!context.captureVerified || !SwipeCommitPolicy.canCommit(context.state, current)) {
             return rejectedSwipe(context)
         }
-        haptics.onKeyPress(context.settings, strong = false)
+        haptics.onDoubleTick(context.settings)
         val request = context.request
         if (request != null) {
             val latest = currentSwipeState(internalInputRequest)
@@ -563,6 +589,7 @@ class CornerstoneImeService :
 
         themeWatcher = SystemThemeWatcher(this) { refreshTheme() }
         themeWatcher.start()
+        refreshScreenMetrics(resources.configuration)
         refreshTheme()
     }
 
@@ -613,13 +640,23 @@ class CornerstoneImeService :
                 val activeSettings = settings
                 val snap = inputSnapshot
                 val activeInternal = internalInputRequest
+                val config = LocalConfiguration.current
+                val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
+                val isCoverScreen = activeSettings.autoCoverScreenProfile && FoldableLayoutProfile.isCoverScreen(
+                    screenWidthDp = config.screenWidthDp.takeIf { it > 0 } ?: screenWidthDp,
+                    screenHeightDp = config.screenHeightDp.takeIf { it > 0 } ?: screenHeightDp,
+                    isLandscape = isLandscape,
+                )
+                val effectiveShowNumberRow = activeSettings.showNumberRow && !isCoverScreen
+                val wisprOverlayState by CornerstoneWisprBridgeService.overlayState.collectAsState()
+
                 // Layout objects are stable for a given page/settings combo; rebuild only when inputs change
                 val layout = remember(
                     activeSettings.layoutId,
                     activeSettings.activeLanguage,
                     activeSettings.enabledLanguages.size > 1,
                     snap.page,
-                    activeSettings.showNumberRow,
+                    effectiveShowNumberRow,
                     snap.fieldContext,
                     snap.imeAction,
                 ) {
@@ -628,10 +665,33 @@ class CornerstoneImeService :
                         language = activeSettings.activeLanguage,
                         multiLanguageEnabled = activeSettings.enabledLanguages.size > 1,
                         page = snap.page,
-                        showNumberRow = activeSettings.showNumberRow,
+                        showNumberRow = effectiveShowNumberRow,
                         fieldContext = snap.fieldContext,
                         imeAction = snap.imeAction,
                     )
+                }
+
+                val hasCompactNumberRow = layout.page == KeyboardPage.ALPHA &&
+                    layout.rows.size >= 5 &&
+                    layout.rows.firstOrNull()?.keys?.all { it.role == KeyRole.NUMBER } == true
+                val effectiveBottomPad = if (isCoverScreen) activeSettings.bottomPaddingDp.coerceAtMost(2f) else activeSettings.bottomPaddingDp
+                val lockedPanelHeightDp = remember(
+                    layout.page,
+                    layout.rows.size,
+                    hasCompactNumberRow,
+                    activeSettings.keyboardHeightScale,
+                    isLandscape,
+                    isCoverScreen,
+                    effectiveBottomPad,
+                ) {
+                    (FoldableLayoutProfile.computeKeyGridHeightDp(
+                        page = layout.page,
+                        rowCount = layout.rows.size,
+                        hasCompactNumberRow = hasCompactNumberRow,
+                        heightScale = activeSettings.keyboardHeightScale,
+                        isLandscape = isLandscape,
+                        isCoverScreen = isCoverScreen,
+                    ) + effectiveBottomPad).dp
                 }
 
                 MaterialTheme(colorScheme = activePalette.materialColorScheme) {
@@ -670,6 +730,12 @@ class CornerstoneImeService :
                                 isPrivateField = snap.isPrivateField,
                                 swipePreviewWord = swipePreviewWord,
                                 pcOnline = pcOnline,
+                                pcPaired = pcPaired,
+                                isCoverScreen = isCoverScreen,
+                                wisprOverlayState = wisprOverlayState,
+                                lookBackFix = pendingLookBackFix,
+                                inlineAgentMatch = inlineAgentMatch,
+                                inlineAgentStream = inlineAgentStream,
                                 onTogglePanel = { target ->
                                     haptics.onKeyPress(activeSettings, strong = false)
                                     activePanel = target
@@ -691,6 +757,7 @@ class CornerstoneImeService :
                                         return@ActionBarStrip
                                     }
                                     haptics.onKeyPress(activeSettings, strong = false)
+                                    pendingLookBackFix = null
                                     typingStats.recordSuggestionPick()
                                     scheduleStatsSave()
                                     invalidateInputWork()
@@ -741,8 +808,80 @@ class CornerstoneImeService :
                                         ActivePanel.DICTATION_PICKER
                                     }
                                 },
+                                onDictationHoldStart = {
+                                    syncControllerPrivacy()
+                                    haptics.onKeyPress(activeSettings, strong = true)
+                                    pendingVoiceAgentId = null
+                                    dictationCoordinator.onDictationHoldStart(
+                                        activeSettings,
+                                        inputSnapshot.isPrivateField,
+                                    )
+                                },
+                                onDictationHoldEnd = {
+                                    syncControllerPrivacy()
+                                    haptics.onGestureTick(activeSettings)
+                                    dictationCoordinator.onDictationHoldEnd(
+                                        activeSettings,
+                                        inputSnapshot.isPrivateField,
+                                    )
+                                },
                                 onBannerAction = { handleBannerAction(it) },
                                 onDismissBanner = { dictationCoordinator.clearBanner() },
+                                onDismissKeyboard = {
+                                    haptics.onGestureTick(activeSettings)
+                                    requestHideSelf(0)
+                                },
+                                onLookBackFixClick = { fix -> applyLookBackFixChip(fix) },
+                                onInlineAgentTriggerClick = { match ->
+                                    haptics.onKeyPress(activeSettings, strong = true)
+                                    runInlineAgentStream(
+                                        agentId = match.agentId,
+                                        agentName = match.displayName,
+                                        prompt = match.prompt,
+                                        label = "Inline @${match.agentId}",
+                                        replaceTrigger = match.fullTriggerText,
+                                    )
+                                },
+                                onInlineStreamInsert = { answer ->
+                                    if (!isExternalWriteBlocked() && !inputSnapshot.isPrivateField) {
+                                        haptics.onKeyPress(activeSettings, strong = false)
+                                        inputBridge.commitText(answer, 1)
+                                    }
+                                    dismissInlineStream()
+                                },
+                                onInlineStreamReplace = { trigger, answer ->
+                                    if (!isExternalWriteBlocked() && !inputSnapshot.isPrivateField) {
+                                        haptics.onDoubleTick(activeSettings)
+                                        val ok = mutateController {
+                                            inputController.applyInlineAgentReplace(trigger, answer, inputBridge)
+                                        }
+                                        if (!ok) {
+                                            inputBridge.commitText(answer, 1)
+                                        }
+                                        inputSnapshot = inputController.snapshot
+                                        inlineAgentMatch = null
+                                    }
+                                    dismissInlineStream()
+                                },
+                                onInlineStreamDismiss = { dismissInlineStream() },
+                                onAmbientClipAction = { clip, actionId ->
+                                    haptics.onKeyPress(activeSettings, strong = true)
+                                    val (prefix, label) = if (actionId == "summarize") {
+                                        "Summarize this briefly in 1-2 crisp sentences, returning only the summary:\n\n" to "Clip Summary"
+                                    } else {
+                                        "Draft a short, natural reply to this copied message in my direct voice. Return only the reply:\n\n" to "Clip Reply"
+                                    }
+                                    val targetAgent = activeSettings.selectedAgentId.ifBlank { AgentDefaults.DEFAULT_AGENT_ID }
+                                    val all = AgentDefaults.builtInAgents + CustomAgentCodec.parse(activeSettings.customAgentsJson)
+                                    val displayName = all.firstOrNull { it.id == targetAgent }?.name ?: targetAgent
+                                    runInlineAgentStream(
+                                        agentId = targetAgent,
+                                        agentName = displayName,
+                                        prompt = prefix + clip.text,
+                                        label = label,
+                                        replaceTrigger = null,
+                                    )
+                                },
                             )
                         }
 
@@ -783,7 +922,11 @@ class CornerstoneImeService :
                                 },
                                 onShiftLongPress = {
                                     syncControllerPrivacy()
-                                    inputSnapshot = inputController.onShiftLongPress()
+                                    val nextSnap = inputController.onShiftLongPress()
+                                    if (nextSnap.shiftState == ShiftState.CAPS_LOCK) {
+                                        haptics.onDoubleTick(activeSettings)
+                                    }
+                                    inputSnapshot = nextSnap
                                 },
                                 onSpacebarLongPress = {
                                     if (activeSettings.enabledLanguages.size > 1) {
@@ -946,6 +1089,8 @@ class CornerstoneImeService :
                                 },
                                 onKeyGeometryChanged = { geom -> keyGeometry = geom },
                                 smartKeyHitBoostCheck = smartKeyBoost,
+                                smartKeyHitScore = smartKeyScore,
+                                isCoverScreen = isCoverScreen,
                                 onFloatingDrag = { dxFrac, dLiftDp ->
                                     val nextX = (activeSettings.floatingOffsetXFraction + dxFrac).coerceIn(0f, 1f)
                                     val nextY = (activeSettings.floatingBottomLiftDp + dLiftDp).coerceIn(0f, 180f)
@@ -966,7 +1111,7 @@ class CornerstoneImeService :
                                 onGestureTickHaptic = { haptics.onGestureTick(activeSettings) },
                             )
                         } else {
-                            PanelGlide(activePanel) { when (activePanel) {
+                            PanelGlide(activePanel, panelHeightDp = lockedPanelHeightDp) { when (activePanel) {
                                 ActivePanel.MORE_TOOLS -> MoreToolsPanel(
                                     palette = activePalette,
                                     incognitoOn = activeSettings.incognitoMode,
@@ -1154,6 +1299,9 @@ class CornerstoneImeService :
                                     },
                                     onToggleNumberRow = { show ->
                                         serviceScope.launch { prefsStore.set(PrefKeys.SHOW_NUMBER_ROW, show) }
+                                    },
+                                    onToggleCoverProfile = { auto ->
+                                        serviceScope.launch { prefsStore.set(PrefKeys.AUTO_COVER_SCREEN_PROFILE, auto) }
                                     },
                                     onReset = {
                                         serviceScope.launch { prefsStore.resetSizing() }
@@ -1368,14 +1516,24 @@ class CornerstoneImeService :
                     )
                 }
                 // Enter can hand focus to another field, so it must not hold a batch open.
+                val prevShift = inputSnapshot.shiftState
                 inputSnapshot = mutateController {
                     if (key.role == KeyRole.ENTER) applyKey() else inputBridge.batchEdit(applyKey)
+                }
+                if (key.role == KeyRole.SHIFT && prevShift != ShiftState.CAPS_LOCK &&
+                    inputSnapshot.shiftState == ShiftState.CAPS_LOCK
+                ) {
+                    haptics.onDoubleTick(settings)
+                }
+                if (key.role == KeyRole.LETTER || key.role == KeyRole.BACKSPACE || key.role == KeyRole.ENTER) {
+                    pendingLookBackFix = null
                 }
                 if (inputSnapshot.composingWord.isEmpty()) {
                     composingTapPoints.clear()
                     pendingCleanTouchSamples.clear()
                 }
                 refreshSuggestions(scheduleJudgeAfter = true)
+                refreshInlineAgentDetector()
             }
         }
     }
@@ -1397,7 +1555,11 @@ class CornerstoneImeService :
         activePanel = ActivePanel.KEYBOARD
         internalInputRequest = null
         pendingAiFix = null
+        pendingLookBackFix = null
+        inlineAgentMatch = null
+        dismissInlineStream()
         inlineAutofillViews.clear()
+        refreshScreenMetrics(resources.configuration)
 
         val fieldCtx = AndroidInputBridge.classifyFieldContext(editorInfo)
         val imeAction = AndroidInputBridge.classifyImeAction(editorInfo)
@@ -1486,7 +1648,13 @@ class CornerstoneImeService :
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        refreshScreenMetrics(newConfig)
         refreshTheme()
+    }
+
+    private fun refreshScreenMetrics(config: Configuration) {
+        if (config.screenWidthDp > 0) screenWidthDp = config.screenWidthDp
+        if (config.screenHeightDp > 0) screenHeightDp = config.screenHeightDp
     }
 
     override fun onDestroy() {
@@ -1542,6 +1710,161 @@ class CornerstoneImeService :
         lastPreviousWord = word
         lastWordUserLocked = userLocked
         inputController.recordUndoPoint(inputBridge)
+        if (!wasAutoCorrected && !userLocked && !inputSnapshot.isPrivateField && !settings.incognitoMode) {
+            scheduleLookBackCheck(previousWord = lastPrevPrevWord, committedWord = word)
+        } else {
+            pendingLookBackFix = null
+        }
+    }
+
+    private fun scheduleLookBackCheck(previousWord: String?, committedWord: String) {
+        lookBackJob?.cancel()
+        val fieldGen = inputGeneration
+        lookBackJob = serviceScope.launch(Dispatchers.Default) {
+            val suggestion = predictionEngine.findLookBackSuggestion(previousWord, committedWord)
+            withContext(Dispatchers.Main.immediate) {
+                if (fieldGen != inputGeneration || inputSnapshot.isPrivateField || inputSnapshot.composingWord.isNotEmpty()) {
+                    return@withContext
+                }
+                pendingLookBackFix = if (!suggestion.isNullOrBlank()) {
+                    LookBackFixUi(wrongWord = committedWord, suggestedWord = suggestion, trailingSep = " ")
+                } else {
+                    null
+                }
+            }
+        }
+    }
+
+    private fun applyLookBackFixChip(fix: LookBackFixUi) {
+        syncControllerPrivacy()
+        if (isExternalWriteBlocked() || inputSnapshot.isPrivateField) {
+            pendingLookBackFix = null
+            return
+        }
+        haptics.onKeyPress(settings, strong = true)
+        pendingLookBackFix = null
+        val applied = mutateController {
+            inputController.applyLookBackFix(
+                wrongWord = fix.wrongWord,
+                replacementWord = fix.suggestedWord,
+                trailingSep = fix.trailingSep,
+                bridge = inputBridge,
+                settings = settings,
+                onWordCommitted = { corrected ->
+                    predictionEngine.recordCommittedWord(corrected, lastPrevPrevWord, isPrivate = false)
+                    lastPreviousWord = corrected
+                    lastWordUserLocked = true
+                },
+            )
+        }
+        if (applied) {
+            inputSnapshot = inputController.snapshot
+            typingStats.recordSuggestionPick()
+            scheduleStatsSave()
+            refreshSuggestions()
+        }
+    }
+
+    private fun refreshInlineAgentDetector() {
+        if (inputSnapshot.isPrivateField || settings.incognitoMode || !pcPaired || internalInputRequest != null) {
+            inlineAgentMatch = null
+            return
+        }
+        val before = inputBridge.getTextBeforeCursor(340)
+        val customAgents = CustomAgentCodec.parse(settings.customAgentsJson)
+        inlineAgentMatch = InlineAgentDetector.detect(
+            beforeCursor = before,
+            isPrivateField = inputSnapshot.isPrivateField || settings.incognitoMode,
+            customAgents = customAgents,
+        )
+    }
+
+    private fun dismissInlineStream() {
+        inlineAgentJob?.cancel()
+        inlineAgentJob = null
+        inlineAgentStream = null
+    }
+
+    private fun runInlineAgentStream(
+        agentId: String,
+        agentName: String,
+        prompt: String,
+        label: String,
+        replaceTrigger: String?,
+    ) {
+        syncControllerPrivacy()
+        if (inputSnapshot.isPrivateField || settings.incognitoMode || prompt.isBlank()) return
+        val current = settings
+        val allAgents = AgentDefaults.builtInAgents + CustomAgentCodec.parse(current.customAgentsJson)
+        val profile = allAgents.firstOrNull { it.id == agentId }
+        val targetUrl = profile?.customEndpoint.orEmpty().ifBlank { current.agentHubEndpoint }
+        if (targetUrl.isBlank() && current.agentHubHosts.isEmpty()) return
+
+        inlineAgentJob?.cancel()
+        inlineAgentMatch = null
+        inlineAgentStream = InlineAgentStreamUi(
+            agentId = agentId,
+            agentName = agentName,
+            streaming = true,
+            text = "",
+            replaceTrigger = replaceTrigger,
+        )
+        threadStore.append(agentId, AgentTurn(fromUser = true, text = prompt, label = label))
+
+        val fieldGen = inputGeneration
+        inlineAgentJob = serviceScope.launch {
+            val composed = buildString {
+                val sysPrompt = profile?.systemPrompt?.trim()
+                if (!sysPrompt.isNullOrEmpty()) {
+                    appendLine(sysPrompt)
+                    appendLine()
+                }
+                append(prompt)
+            }
+            val result = withContext(Dispatchers.IO) {
+                AgentHubClient.streamPrompt(
+                    composedText = composed,
+                    agentId = agentId,
+                    targetEndpoint = targetUrl,
+                    hubEndpoint = current.agentHubEndpoint,
+                    hubBearerToken = current.agentHubToken,
+                    knownHubEndpoints = current.agentHubHosts,
+                    onDelta = { partial ->
+                        serviceScope.launch(Dispatchers.Main.immediate) {
+                            if (fieldGen == inputGeneration && inlineAgentStream != null) {
+                                inlineAgentStream = inlineAgentStream?.copy(text = partial)
+                            }
+                        }
+                    },
+                )
+            }
+            if (fieldGen != inputGeneration) return@launch
+            when (result) {
+                is AgentCallResult.Success -> {
+                    pcOnline = true
+                    threadStore.append(agentId, AgentTurn(fromUser = false, text = result.answer, label = label))
+                    inlineAgentStream = InlineAgentStreamUi(
+                        agentId = agentId,
+                        agentName = agentName,
+                        streaming = false,
+                        text = result.answer,
+                        replaceTrigger = replaceTrigger,
+                    )
+                }
+                else -> {
+                    val err = AgentHubClient.humanErrorMessage(result, agentName)
+                    threadStore.append(agentId, AgentTurn(fromUser = false, text = err, label = label, isError = true))
+                    inlineAgentStream = InlineAgentStreamUi(
+                        agentId = agentId,
+                        agentName = agentName,
+                        streaming = false,
+                        text = err,
+                        replaceTrigger = null,
+                        isError = true,
+                    )
+                }
+            }
+        }
     }
 
     /** Learn a corrected swipe against the word before the original guess, never guess -> correction. */
@@ -1596,6 +1919,9 @@ class CornerstoneImeService :
         swipePreviewGen++
         swipePreviewJob?.cancel()
         swipePreviewWord = null
+        lookBackJob?.cancel()
+        pendingLookBackFix = null
+        inlineAgentMatch = null
         invalidateSuggestionWork()
     }
 

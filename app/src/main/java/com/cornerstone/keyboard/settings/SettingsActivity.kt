@@ -578,6 +578,7 @@ private fun TypingTab(
         }
         Spacer(Modifier.height(8.dp))
         ToggleRow("Dedicated top number row", settings.showNumberRow, palette) { scope.launch { prefsStore.set(PrefKeys.SHOW_NUMBER_ROW, it) } }
+        ToggleRow("Auto-compact on Razr cover screen", settings.autoCoverScreenProfile, palette) { scope.launch { prefsStore.set(PrefKeys.AUTO_COVER_SCREEN_PROFILE, it) } }
         Text("Keyboard Height: ${(settings.keyboardHeightScale * 100).toInt()}%", color = palette.keyText, fontSize = 13.sp)
         Slider(value = settings.keyboardHeightScale, onValueChange = { scope.launch { prefsStore.set(PrefKeys.KEYBOARD_HEIGHT_SCALE, it) } }, valueRange = 0.8f..1.35f)
         Text("Bottom Cushion: ${settings.bottomPaddingDp.toInt()} dp", color = palette.keyText, fontSize = 13.sp)
@@ -710,6 +711,13 @@ private fun DictationTab(
             fontSize = 12.sp,
         )
         Spacer(Modifier.height(8.dp))
+        ToggleRow(
+            label = "Hold-to-talk on Flow button (press & release)",
+            checked = settings.flowHoldToTalk,
+            palette = palette,
+        ) { enabled ->
+            scope.launch { prefsStore.set(PrefKeys.FLOW_HOLD_TO_TALK, enabled) }
+        }
         ToggleRow(
             label = "Legacy floating-bubble tap (Accessibility)",
             checked = settings.wisprLegacyBubbleTap,

@@ -276,6 +276,9 @@ object AgentHubClient {
     fun healthEndpointFromHub(hubEndpoint: String): String =
         "${baseUrlFromEndpoint(hubEndpoint)}/health"
 
+    fun streamEndpointFromHub(hubEndpoint: String): String =
+        "${baseUrlFromEndpoint(hubEndpoint)}/agentkey/stream"
+
     /**
      * Auto-connect: probes candidate hub endpoints in priority order (USB loopback
      * `127.0.0.1` first, then Tailscale IP) and caches the live reachable endpoint.
@@ -473,6 +476,104 @@ object AgentHubClient {
 
         val client = if (shortTimeout) fixClient else promptClient
         return executeAnswerCall(client, finalReq)
+    }
+
+    /**
+     * Streams tokens live from the paired PC hub's `POST /agentkey/stream` SSE endpoint,
+     * invoking [onDelta] with the growing answer on each chunk.
+     * Falls back cleanly to standard [sendPrompt] for custom/foreign URLs or older hubs (HTTP 404).
+     * Never sends the hub Bearer token to a foreign endpoint.
+     */
+    fun streamPrompt(
+        composedText: String,
+        agentId: String,
+        targetEndpoint: String,
+        hubEndpoint: String,
+        hubBearerToken: String,
+        knownHubEndpoints: List<String> = emptyList(),
+        onDelta: (accumulatedText: String) -> Unit,
+    ): AgentCallResult {
+        val isCustom = targetEndpoint.isNotBlank() && isForeignEndpoint(targetEndpoint, hubEndpoint, knownHubEndpoints)
+        if (isCustom) {
+            val res = sendPrompt(
+                composedText = composedText,
+                agentId = agentId,
+                targetEndpoint = targetEndpoint,
+                hubEndpoint = hubEndpoint,
+                hubBearerToken = hubBearerToken,
+                knownHubEndpoints = knownHubEndpoints,
+            )
+            if (res is AgentCallResult.Success) onDelta(res.answer)
+            return res
+        }
+        val resolvedHub = autoResolveHubEndpoint(knownHubEndpoints, hubEndpoint)
+        if (resolvedHub.isBlank()) return AgentCallResult.MissingConfig
+        val streamUrl = streamEndpointFromHub(resolvedHub)
+        val payload = wireJson.encodeToString(AgentWirePayload(text = composedText, agent = agentId))
+            .toRequestBody("application/json; charset=utf-8".toMediaType())
+        val req = try {
+            val b = Request.Builder()
+                .url(streamUrl)
+                .header("Accept", "text/event-stream")
+                .post(payload)
+            if (hubBearerToken.isNotBlank()) {
+                b.header("Authorization", "Bearer ${hubBearerToken.trim()}")
+            }
+            b.build()
+        } catch (_: IllegalArgumentException) {
+            return AgentCallResult.BadUrl
+        }
+
+        return try {
+            promptClient.newCall(req).execute().use { resp ->
+                if (resp.code == 404 || resp.code == 405) {
+                    val fallback = sendPrompt(
+                        composedText = composedText,
+                        agentId = agentId,
+                        targetEndpoint = resolvedHub,
+                        hubEndpoint = resolvedHub,
+                        hubBearerToken = hubBearerToken,
+                        knownHubEndpoints = knownHubEndpoints,
+                    )
+                    if (fallback is AgentCallResult.Success) onDelta(fallback.answer)
+                    return fallback
+                }
+                if (!resp.isSuccessful) return AgentCallResult.HttpError(resp.code)
+                val reader = resp.body?.charStream()?.buffered() ?: return AgentCallResult.ParseError
+                val acc = StringBuilder()
+                var finalAnswer: String? = null
+                var streamError: String? = null
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    when (val ev = AgentSseParser.parseLine(line)) {
+                        is AgentSseEvent.Delta -> {
+                            acc.append(ev.text)
+                            onDelta(acc.toString())
+                        }
+                        is AgentSseEvent.Done -> {
+                            finalAnswer = ev.answer
+                            if (ev.answer.isNotBlank()) onDelta(ev.answer)
+                        }
+                        is AgentSseEvent.Error -> {
+                            streamError = ev.message
+                        }
+                        null -> Unit
+                    }
+                }
+                val answer = (finalAnswer ?: acc.toString()).trim()
+                when {
+                    answer.isNotBlank() -> AgentCallResult.Success(answer)
+                    !streamError.isNullOrBlank() -> AgentCallResult.HttpError(502)
+                    else -> AgentCallResult.ParseError
+                }
+            }
+        } catch (_: SocketTimeoutException) {
+            AgentCallResult.Timeout
+        } catch (_: IOException) {
+            AgentCallResult.NetworkError
+        } catch (_: Throwable) {
+            AgentCallResult.NetworkError
+        }
     }
 
     /**
@@ -800,5 +901,115 @@ object AiFixEngine {
             System.arraycopy(cur, 0, prev, 0, prev.size)
         }
         return prev[b.length]
+    }
+}
+
+sealed class AgentSseEvent {
+    data class Delta(val text: String) : AgentSseEvent()
+    data class Done(val answer: String) : AgentSseEvent()
+    data class Error(val message: String) : AgentSseEvent()
+}
+
+/** Pure, kotlinx.serialization-based SSE line parser (100% JVM unit-testable). */
+object AgentSseParser {
+    @Serializable
+    private data class SseWireFrame(
+        val delta: String? = null,
+        val done: Boolean? = null,
+        val answer: String? = null,
+        val error: String? = null,
+    )
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    fun parseLine(line: String): AgentSseEvent? {
+        val trimmed = line.trim()
+        if (!trimmed.startsWith("data:")) return null
+        val payload = trimmed.removePrefix("data:").trim()
+        if (payload.isEmpty() || payload == "[DONE]") return null
+        val frame = try {
+            json.decodeFromString<SseWireFrame>(payload)
+        } catch (_: Throwable) {
+            return null
+        }
+        return when {
+            !frame.error.isNullOrBlank() -> AgentSseEvent.Error(frame.error)
+            frame.done == true -> AgentSseEvent.Done(frame.answer.orEmpty().trim())
+            !frame.delta.isNullOrEmpty() -> AgentSseEvent.Delta(frame.delta)
+            else -> null
+        }
+    }
+}
+
+data class InlineAgentMatch(
+    val agentId: String,
+    val displayName: String,
+    val prompt: String,
+    /** Exact trailing slice in the text field (e.g. `@kaori draft a quick reply`) for safe replacement. */
+    val fullTriggerText: String,
+)
+
+/**
+ * Detects inline `@kaori ...` / `@jarvis ...` / `@claude ...` / `@codex ...` / `@polish ...`
+ * (plus any custom agent slugs) typed directly inside any non-private text field.
+ */
+object InlineAgentDetector {
+    private const val MIN_PROMPT_CHARS = 3
+    private const val MAX_PROMPT_CHARS = 280
+    private val BUILT_IN_NAMES = mapOf(
+        "kaori" to "Kaori",
+        "jarvis" to "Jarvis",
+        "claude" to "Claude",
+        "codex" to "Codex",
+        "polish" to "Polish",
+    )
+    private val TRIGGER_RE = Regex("""(?:^|[\s\n])@([a-zA-Z0-9_-]{2,24})[ \t]+([^\n]{3,280})$""")
+
+    fun detect(
+        beforeCursor: String,
+        isPrivateField: Boolean,
+        customAgents: List<AgentProfile> = emptyList(),
+    ): InlineAgentMatch? {
+        if (isPrivateField || beforeCursor.length < 6) return null
+        val tail = if (beforeCursor.length > 340) beforeCursor.takeLast(340) else beforeCursor
+        val match = TRIGGER_RE.find(tail) ?: return null
+        val rawHandle = match.groupValues[1].lowercase(Locale.US)
+        val prompt = match.groupValues[2].trim()
+        if (prompt.length < MIN_PROMPT_CHARS || prompt.length > MAX_PROMPT_CHARS) return null
+
+        val builtInName = BUILT_IN_NAMES[rawHandle]
+        val customMatch = customAgents.firstOrNull { it.id.equals(rawHandle, ignoreCase = true) }
+        val displayName = builtInName ?: customMatch?.name ?: return null
+
+        val atIdx = match.value.indexOf('@')
+        if (atIdx < 0) return null
+        val triggerText = match.value.substring(atIdx)
+        return InlineAgentMatch(
+            agentId = rawHandle,
+            displayName = displayName,
+            prompt = prompt,
+            fullTriggerText = triggerText,
+        )
+    }
+}
+
+/** Ambient clipboard intelligence: quietly offers Reply / Summarize micro-chips for long copied messages. */
+object AmbientAgentHelper {
+    const val MIN_CLIP_CHARS = 36
+    const val MAX_CLIP_CHARS = 4000
+
+    fun shouldOfferClipboardActions(
+        clipText: String?,
+        isPrivateField: Boolean,
+        pcPaired: Boolean,
+    ): Boolean {
+        if (isPrivateField || !pcPaired || clipText.isNullOrBlank()) return false
+        val trimmed = clipText.trim()
+        if (trimmed.length < MIN_CLIP_CHARS || trimmed.length > MAX_CLIP_CHARS) return false
+        // Skip single-token secrets/codes/hashes that have no spaces and look like opaque tokens.
+        if (!trimmed.contains(' ') && !trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+            return false
+        }
+        return true
     }
 }

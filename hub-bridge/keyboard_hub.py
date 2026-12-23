@@ -10,13 +10,14 @@ directly to the live agent fleet on this PC:
   - polish  : Local Qwen 4 (:8090) when loaded, falling back to fast Claude Haiku
 
 HTTP Contract:
-  GET  /health        -> {"ok": true, "service": "cornerstone-keyboard-hub", "hosts": [...]}
-  GET  /agents        -> {"agents": {id: {"name", "role", "online"}}}
-  GET  /pairing       -> (Bearer) {"hosts": [...], "pc_dictation_hosts": [...]}
-  POST /agentkey      -> (Bearer) {"text": str, "agent": str} -> {"answer": str}
-  POST /fix           -> (Bearer) {"text": str} -> {"answer": str}
-  GET  /clip          -> (Bearer) {"answer": str}   text on the PC clipboard
-  POST /clip          -> (Bearer) {"text": str}     put text on the PC clipboard
+  GET  /health          -> {"ok": true, "service": "cornerstone-keyboard-hub", "hosts": [...], "streaming": true}
+  GET  /agents          -> {"agents": {id: {"name", "role", "online"}}}
+  GET  /pairing         -> (Bearer) {"hosts": [...], "pc_dictation_hosts": [...]}
+  POST /agentkey        -> (Bearer) {"text": str, "agent": str} -> {"answer": str}
+  POST /agentkey/stream -> (Bearer) {"text": str, "agent": str} -> text/event-stream SSE deltas + done
+  POST /fix             -> (Bearer) {"text": str} -> {"answer": str}
+  GET  /clip            -> (Bearer) {"answer": str}   text on the PC clipboard
+  POST /clip            -> (Bearer) {"text": str}     put text on the PC clipboard
 
 Secrets stay in ~/.config/cornerstone-keyboard-hub/config.json (mode 0600) and are
 never logged or committed.
@@ -39,7 +40,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 SERVICE_NAME = "cornerstone-keyboard-hub"
 HOME = Path.home()
@@ -329,6 +330,305 @@ def dispatch_agent(agent_id: str, text: str) -> str:
     return run_hermes_kaori(text)
 
 
+def _extract_claude_stream_delta(line: str) -> tuple[str | None, str | None, str | None]:
+    """Parse one JSONL line from `claude -p --output-format stream-json --verbose --include-partial-messages`.
+    Returns `(delta_text, final_result_text, error_text)`.
+    """
+    line = line.strip()
+    if not line:
+        return None, None, None
+    try:
+        obj = json.loads(line)
+    except Exception:
+        return None, None, None
+    if not isinstance(obj, dict):
+        return None, None, None
+    ev_type = obj.get("type")
+    if ev_type == "stream_event":
+        ev = obj.get("event") or {}
+        if ev.get("type") == "content_block_delta":
+            delta = ev.get("delta") or {}
+            if delta.get("type") == "text_delta":
+                piece = delta.get("text")
+                if isinstance(piece, str) and piece:
+                    return piece, None, None
+    elif ev_type == "result":
+        if obj.get("is_error"):
+            err = str(obj.get("result") or obj.get("error") or "Claude error")
+            return None, None, err
+        res = obj.get("result")
+        if isinstance(res, str) and res.strip():
+            return None, res, None
+    return None, None, None
+
+
+def _extract_hermes_stream_delta(line: str) -> tuple[str | None, str | None, str | None]:
+    """Parse one JSONL line from `hermes chat --format stream-json`.
+    Returns `(delta_text, final_result_text, error_text)`.
+    """
+    line = line.strip()
+    if not line:
+        return None, None, None
+    try:
+        obj = json.loads(line)
+    except Exception:
+        return None, None, None
+    if not isinstance(obj, dict):
+        return None, None, None
+    ev_type = obj.get("type")
+    if ev_type == "text":
+        piece = obj.get("text")
+        if isinstance(piece, str) and piece:
+            return piece, None, None
+    elif ev_type == "result":
+        exit_code = obj.get("exit_code", 0)
+        err = obj.get("error")
+        if exit_code not in (0, None) or err:
+            return None, None, str(err or f"Hermes failed ({exit_code})")
+        res = obj.get("text")
+        if isinstance(res, str) and res.strip():
+            return None, res, None
+    return None, None, None
+
+
+def stream_qwen4_local(system_prompt: str, user_text: str, timeout: int = 35) -> Iterator[str] | None:
+    if not qwen4_online():
+        return None
+    payload = json.dumps({
+        "model": "qwen4",
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_text},
+        ],
+        "temperature": 0.2,
+        "max_tokens": 512,
+        "stream": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{QWEN4_URL}/v1/chat/completions",
+        data=payload,
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+        method="POST",
+    )
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except Exception as e:
+        log.warning("local qwen4 stream connect failed: %s", e)
+        return None
+
+    def _gen() -> Iterator[str]:
+        try:
+            with resp:
+                for raw in resp:
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if not data or data == "[DONE]":
+                        continue
+                    try:
+                        obj = json.loads(data)
+                        choices = obj.get("choices") or []
+                        if choices:
+                            delta = (choices[0].get("delta") or {}).get("content")
+                            if isinstance(delta, str) and delta:
+                                yield delta
+                    except Exception:
+                        continue
+        except Exception as e:
+            log.warning("local qwen4 stream interrupted: %s", e)
+
+    return _gen()
+
+
+def _stream_cli_jsonl(
+    cmd: list[str],
+    stdin_text: str,
+    parser,
+    label: str,
+    timeout: int = 120,
+) -> Iterator[str]:
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        cwd=str(HOME),
+    )
+    timed_out = threading.Event()
+
+    def _kill_on_timeout() -> None:
+        timed_out.set()
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+    timer = threading.Timer(timeout, _kill_on_timeout)
+    timer.daemon = True
+    timer.start()
+
+    try:
+        if proc.stdin is not None:
+            proc.stdin.write(stdin_text)
+            proc.stdin.close()
+
+        emitted_any = False
+        final_result: str | None = None
+        last_error: str | None = None
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            delta, final_text, err = parser(line)
+            if delta:
+                emitted_any = True
+                yield delta
+            if final_text is not None:
+                final_result = final_text
+            if err:
+                last_error = err
+
+        stderr_text = proc.stderr.read() if proc.stderr is not None else ""
+        rc = proc.wait(timeout=5)
+        if timed_out.is_set():
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        if not emitted_any:
+            if final_result:
+                cleaned = clean_cli_output(final_result)
+                if cleaned:
+                    yield cleaned
+                    return
+            if last_error:
+                raise RuntimeError(last_error[:240])
+            err_msg = clean_cli_output(stderr_text)[:240]
+            raise RuntimeError(f"{label} failed ({rc}): {err_msg or 'empty response'}")
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def stream_claude(system_prompt: str, user_text: str, model: str | None = None, timeout: int = 90) -> Iterator[str]:
+    exe = str(CLAUDE_BIN) if CLAUDE_BIN.is_file() else (shutil.which("claude") or "")
+    if not exe:
+        raise RuntimeError("Claude CLI not installed")
+    cmd = [
+        exe,
+        "-p",
+        "--output-format", "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--no-session-persistence",
+        "--tools", "",
+        "--system-prompt", system_prompt,
+    ]
+    if model:
+        cmd.extend(["--model", model])
+    return _stream_cli_jsonl(cmd, user_text, _extract_claude_stream_delta, "Claude", timeout=timeout)
+
+
+def stream_hermes_kaori(user_text: str, timeout: int = 120) -> Iterator[str]:
+    exe = str(HERMES_BIN) if HERMES_BIN.is_file() else (shutil.which("hermes") or "")
+    if not exe:
+        raise RuntimeError("Hermes CLI not installed")
+    prompt = f"{KEYBOARD_SYSTEM_PROMPT}\n\nRequest:\n{user_text}"
+    cmd = [
+        exe,
+        "chat",
+        "--oneshot",
+        "-Q",
+        "--format", "stream-json",
+        "--continue", "cornerstone-keyboard-kaori",
+        "--create-if-missing",
+        "--query-file", "-",
+    ]
+    return _stream_cli_jsonl(cmd, prompt, _extract_hermes_stream_delta, "Kaori (Hermes)", timeout=timeout)
+
+
+def stream_codex(user_text: str, timeout: int = 120) -> Iterator[str]:
+    exe = str(CODEX_BIN) if CODEX_BIN.is_file() else (shutil.which("codex") or "")
+    if not exe:
+        raise RuntimeError("Codex CLI not installed")
+    prompt = f"{KEYBOARD_SYSTEM_PROMPT}\n\n{user_text}"
+    proc = subprocess.Popen(
+        [exe, "exec", "--skip-git-repo-check", "-"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        cwd=str(HOME),
+    )
+    timed_out = threading.Event()
+    timer = threading.Timer(timeout, lambda: (timed_out.set(), proc.kill()))
+    timer.daemon = True
+    timer.start()
+    try:
+        if proc.stdin is not None:
+            proc.stdin.write(prompt)
+            proc.stdin.close()
+        emitted = False
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            clean_piece = ANSI_ESCAPE_RE.sub("", line)
+            if clean_piece:
+                emitted = True
+                yield clean_piece
+        stderr_text = proc.stderr.read() if proc.stderr is not None else ""
+        rc = proc.wait(timeout=5)
+        if timed_out.is_set():
+            raise subprocess.TimeoutExpired([exe], timeout)
+        if rc != 0 and not emitted:
+            err = clean_cli_output(stderr_text)[:240]
+            raise RuntimeError(f"Codex failed ({rc}): {err or 'empty response'}")
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def stream_jarvis(user_text: str) -> Iterator[str]:
+    vitals = jarvis_vitals_summary()
+    sys_prompt = KEYBOARD_SYSTEM_PROMPT + (
+        f"\nYou are Cornerstone Jarvis with live PC telemetry: {vitals}"
+        if vitals
+        else "\nYou are Cornerstone Jarvis, the owner's PC assistant."
+    )
+    local_stream = stream_qwen4_local(sys_prompt, user_text)
+    if local_stream is not None:
+        return local_stream
+    return stream_claude(sys_prompt, user_text, model="claude-haiku-4-5", timeout=60)
+
+
+def stream_polish(user_text: str) -> Iterator[str]:
+    local_stream = stream_qwen4_local(FIX_SYSTEM_PROMPT, user_text, timeout=15)
+    if local_stream is not None:
+        return local_stream
+    return stream_claude(FIX_SYSTEM_PROMPT, user_text, model="claude-haiku-4-5", timeout=35)
+
+
+def dispatch_agent_stream(agent_id: str, text: str) -> Iterator[str]:
+    key = (agent_id or "kaori").strip().lower()
+    if key in ("kaori", "hermes", "kimi"):
+        return stream_hermes_kaori(text)
+    if key == "jarvis":
+        return stream_jarvis(text)
+    if key == "claude":
+        return stream_claude(KEYBOARD_SYSTEM_PROMPT, text, timeout=90)
+    if key == "codex":
+        return stream_codex(text)
+    if key in ("polish", "fast", "fix"):
+        return stream_polish(text)
+    return stream_hermes_kaori(text)
+
+
 CLIP_MAX_BYTES = 100_000
 
 
@@ -436,6 +736,11 @@ def make_handler(state: HubState):
             except Exception:
                 return None
 
+        def _send_sse_event(self, payload: dict[str, Any]) -> None:
+            chunk = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+            self.wfile.write(chunk)
+            self.wfile.flush()
+
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0].rstrip("/") or "/"
             if path == "/health":
@@ -443,6 +748,7 @@ def make_handler(state: HubState):
                     "ok": True,
                     "service": SERVICE_NAME,
                     "hosts": state.hosts,
+                    "streaming": True,
                 })
                 return
             if path == "/agents":
@@ -501,6 +807,46 @@ def make_handler(state: HubState):
                 except Exception as e:
                     log.warning("agentkey(%s) failed: %s", agent, e)
                     self._send_json(502, {"error": str(e)})
+                return
+
+            if path == "/agentkey/stream":
+                text = str(body.get("text") or "").strip()
+                agent = str(body.get("agent") or "kaori").strip()
+                if not text:
+                    self._send_json(400, {"error": "empty text"})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                chunks: list[str] = []
+                try:
+                    for delta in dispatch_agent_stream(agent, text):
+                        if not delta:
+                            continue
+                        chunks.append(delta)
+                        self._send_sse_event({"delta": delta})
+                    final_answer = clean_cli_output("".join(chunks))
+                    if not final_answer:
+                        self._send_sse_event({"error": f"{agent} returned an empty response"})
+                    else:
+                        self._send_sse_event({"done": True, "answer": final_answer, "agent": agent})
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                except subprocess.TimeoutExpired:
+                    try:
+                        self._send_sse_event({"error": f"{agent} timed out"})
+                    except Exception:
+                        pass
+                except Exception as e:
+                    log.warning("agentkey/stream(%s) failed: %s", agent, e)
+                    try:
+                        self._send_sse_event({"error": str(e)})
+                    except Exception:
+                        pass
                 return
 
             if path == "/clip":

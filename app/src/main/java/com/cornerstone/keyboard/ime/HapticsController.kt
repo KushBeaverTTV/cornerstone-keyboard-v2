@@ -48,7 +48,7 @@ class HapticsController(private val context: Context) {
         ) == true
     private val hasAmplitude = vibrator?.hasAmplitudeControl() == true
 
-    private enum class Pulse { LETTER, STRONG, TICK }
+    private enum class Pulse { LETTER, STRONG, TICK, DOUBLE_TICK }
 
     // Built once per feel/length so a key press allocates nothing. Touched only on `thread`.
     private var builtFor: Pair<HapticFeel, Int>? = null
@@ -66,6 +66,11 @@ class HapticsController(private val context: Context) {
 
     fun onGestureTick(settings: KeyboardSettings) {
         if (settings.hapticFeedback) vibrate(settings, Pulse.TICK)
+    }
+
+    /** Crisp two-tap tactile confirmation for Caps Lock engagement and glide word commits. */
+    fun onDoubleTick(settings: KeyboardSettings) {
+        if (settings.hapticFeedback) vibrate(settings, Pulse.DOUBLE_TICK)
     }
 
     fun onKeySound(settings: KeyboardSettings, role: KeyRole) {
@@ -151,14 +156,30 @@ class HapticsController(private val context: Context) {
                 HapticFeel.CRISP -> 1f
                 HapticFeel.DEEP -> 1.5f
             }
+            if (pulse == Pulse.DOUBLE_TICK) {
+                return VibrationEffect.startComposition()
+                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, (0.38f * scale).coerceIn(0.05f, 1f))
+                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, (0.48f * scale).coerceIn(0.05f, 1f), 26)
+                    .compose()
+            }
             val (primitive, strength) = when (pulse) {
                 Pulse.TICK -> VibrationEffect.Composition.PRIMITIVE_LOW_TICK to 0.32f
                 Pulse.LETTER -> VibrationEffect.Composition.PRIMITIVE_LOW_TICK to 0.52f
                 Pulse.STRONG -> VibrationEffect.Composition.PRIMITIVE_CLICK to 0.42f
+                Pulse.DOUBLE_TICK -> VibrationEffect.Composition.PRIMITIVE_CLICK to 0.48f
             }
             return VibrationEffect.startComposition()
                 .addPrimitive(primitive, (strength * scale).coerceIn(0.05f, 1f))
                 .compose()
+        }
+        if (pulse == Pulse.DOUBLE_TICK) {
+            val (timings, rawAmps) = doubleTickWaveform(feel, baseMs)
+            val amps = if (hasAmplitude) {
+                rawAmps
+            } else {
+                intArrayOf(0, VibrationEffect.DEFAULT_AMPLITUDE, 0, VibrationEffect.DEFAULT_AMPLITUDE)
+            }
+            return VibrationEffect.createWaveform(timings, amps, -1)
         }
         val shape = pulseShape(pulse.ordinal, feel, baseMs)
         return VibrationEffect.createOneShot(
@@ -180,6 +201,15 @@ class HapticsController(private val context: Context) {
                 2 -> (baseMs + extraMs - 3).toLong().coerceIn(3L, 30L) to (amplitude * 0.6f).toInt()
                 else -> (baseMs + extraMs).toLong().coerceIn(4L, 60L) to amplitude
             }
+        }
+
+        /** Two-beat tactile waveform (first light tick, 26 ms pause, crisp accent beat) for fallback vibrators. */
+        fun doubleTickWaveform(feel: HapticFeel, baseMs: Int): Pair<LongArray, IntArray> {
+            val (tickLen, tickAmp) = pulseShape(2, feel, baseMs)
+            val (accentLen, accentAmp) = pulseShape(1, feel, baseMs)
+            val timings = longArrayOf(0L, tickLen.coerceIn(3L, 20L), 26L, accentLen.coerceIn(4L, 28L))
+            val amplitudes = intArrayOf(0, tickAmp.coerceIn(1, 255), 0, accentAmp.coerceIn(1, 255))
+            return timings to amplitudes
         }
     }
 }

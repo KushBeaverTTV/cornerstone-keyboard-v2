@@ -1,11 +1,25 @@
 package com.cornerstone.keyboard.ui
 
+import android.animation.ValueAnimator
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import android.view.KeyEvent
 import android.view.View
 import androidx.compose.foundation.Canvas
@@ -77,13 +91,16 @@ import com.cornerstone.keyboard.agent.AgentPromptRequest
 import com.cornerstone.keyboard.agent.AgentThreadStore
 import com.cornerstone.keyboard.agent.AgentTurn
 import com.cornerstone.keyboard.agent.AiFixEngine
+import com.cornerstone.keyboard.agent.AmbientAgentHelper
 import com.cornerstone.keyboard.agent.CustomAgentCodec
+import com.cornerstone.keyboard.agent.InlineAgentMatch
 import com.cornerstone.keyboard.data.DictationBackendType
 import com.cornerstone.keyboard.data.KeyboardMode
 import com.cornerstone.keyboard.data.KeyboardSettings
 import com.cornerstone.keyboard.data.ThemeMode
 import com.cornerstone.keyboard.dictation.BannerAction
 import com.cornerstone.keyboard.dictation.DictationUiState
+import com.cornerstone.keyboard.dictation.WisprOverlayState
 import com.cornerstone.keyboard.features.ClipboardItem
 import com.cornerstone.keyboard.features.ClipboardStore
 import com.cornerstone.keyboard.features.DeviceControls
@@ -110,6 +127,23 @@ enum class ActivePanel {
     EXPANSIONS,
     DICTATION_PICKER,
 }
+
+/** Transient 1-tap error recovery chip shown after Space for an unfixed slip in the previous word. */
+data class LookBackFixUi(
+    val wrongWord: String,
+    val suggestedWord: String,
+    val trailingSep: String = " ",
+)
+
+/** Live token-by-token inline agent response rendered right inside the top ActionBarStrip. */
+data class InlineAgentStreamUi(
+    val agentId: String,
+    val agentName: String,
+    val streaming: Boolean,
+    val text: String,
+    val replaceTrigger: String? = null,
+    val isError: Boolean = false,
+)
 
 /**
  * Active IME-native input target so panels (Emoji search, GIF search, Agent follow-up,
@@ -145,9 +179,11 @@ fun InternalInputBanner(
         Surface(
             color = palette.chipSurface,
             shape = RoundedCornerShape(8.dp),
-            modifier = Modifier.clickable(onClick = onCancel),
+            modifier = Modifier.size(34.dp).clickable(onClick = onCancel),
         ) {
-            Text("✕", color = palette.chipText, fontSize = 14.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+            Box(contentAlignment = Alignment.Center) {
+                CloseVectorIcon(tint = palette.chipText, modifier = Modifier.size(13.dp))
+            }
         }
         Surface(
             color = palette.keySurface,
@@ -169,12 +205,12 @@ fun InternalInputBanner(
                     modifier = Modifier.weight(1f),
                 )
                 if (text.isNotEmpty()) {
-                    Text(
-                        "⌫",
-                        color = palette.keyHintText,
-                        fontSize = 14.sp,
+                    Box(
                         modifier = Modifier.clickable(onClick = onClear).padding(start = 6.dp),
-                    )
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        BackspaceMiniVectorIcon(tint = palette.keyHintText, modifier = Modifier.size(16.dp))
+                    }
                 }
             }
         }
@@ -216,6 +252,12 @@ fun ActionBarStrip(
     isPrivateField: Boolean,
     swipePreviewWord: String? = null,
     pcOnline: Boolean = false,
+    pcPaired: Boolean = false,
+    isCoverScreen: Boolean = false,
+    wisprOverlayState: WisprOverlayState = WisprOverlayState.HIDDEN,
+    lookBackFix: LookBackFixUi? = null,
+    inlineAgentMatch: InlineAgentMatch? = null,
+    inlineAgentStream: InlineAgentStreamUi? = null,
     onTogglePanel: (ActivePanel) -> Unit,
     onLongPressAgent: () -> Unit,
     onSuggestionClick: (SuggestionItem) -> Unit,
@@ -224,14 +266,47 @@ fun ActionBarStrip(
     onAiFixClick: (AiFixEngine.SentenceCapture) -> Unit,
     onDictationPress: () -> Unit,
     onDictationLongPress: () -> Unit,
+    onDictationHoldStart: (() -> Unit)? = null,
+    onDictationHoldEnd: (() -> Unit)? = null,
     onBannerAction: (BannerAction) -> Unit,
     onDismissBanner: () -> Unit,
+    onDismissKeyboard: () -> Unit = {},
+    onLookBackFixClick: (LookBackFixUi) -> Unit = {},
+    onInlineAgentTriggerClick: (InlineAgentMatch) -> Unit = {},
+    onInlineStreamInsert: (String) -> Unit = {},
+    onInlineStreamReplace: (trigger: String, answer: String) -> Unit = { _, _ -> },
+    onInlineStreamDismiss: () -> Unit = {},
+    onAmbientClipAction: (clip: ClipboardItem, actionId: String) -> Unit = { _, _ -> },
 ) {
+    val barHeight = if (isCoverScreen) 38.dp else 44.dp
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val dismissThresholdPx = with(density) { 32.dp.toPx() }
+    var holdPressed by remember { mutableStateOf(false) }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(44.dp)
+            .height(barHeight)
             .background(palette.actionBarBackground)
+            .pointerInput(dismissThresholdPx) {
+                var accumDown = 0f
+                var dismissedThisDrag = false
+                detectVerticalDragGestures(
+                    onDragStart = {
+                        accumDown = 0f
+                        dismissedThisDrag = false
+                    },
+                    onVerticalDrag = { _, dragAmount ->
+                        if (dragAmount > 0f) {
+                            accumDown += dragAmount
+                            if (!dismissedThisDrag && accumDown >= dismissThresholdPx) {
+                                dismissedThisDrag = true
+                                onDismissKeyboard()
+                            }
+                        }
+                    },
+                )
+            }
             .padding(horizontal = 6.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -299,15 +374,88 @@ fun ActionBarStrip(
                     color = palette.popupSurface,
                     shape = RoundedCornerShape(14.dp),
                 ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Box(Modifier.size(6.dp).background(palette.swipeTrail, CircleShape))
+                        Text(
+                            text = swipePreviewWord,
+                            color = palette.popupText,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            } else if (inlineAgentStream != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.keySurface)
+                        .border(0.8.dp, palette.actionKeySurface.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    SparkleVectorIcon(tint = palette.actionKeySurface, modifier = Modifier.size(13.dp))
+                    val previewText = when {
+                        inlineAgentStream.streaming && inlineAgentStream.text.isBlank() -> "${inlineAgentStream.agentName}…"
+                        inlineAgentStream.streaming -> "${inlineAgentStream.text.replace('\n', ' ')}▍"
+                        else -> inlineAgentStream.text.replace('\n', ' ')
+                    }
                     Text(
-                        text = swipePreviewWord,
-                        color = palette.popupText,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
+                        text = previewText,
+                        color = if (inlineAgentStream.isError) Color(0xFFFF6B6B) else palette.keyText,
+                        fontSize = 12.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 5.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable(enabled = !inlineAgentStream.streaming && !inlineAgentStream.isError && inlineAgentStream.text.isNotBlank()) {
+                                val trig = inlineAgentStream.replaceTrigger
+                                if (trig != null) {
+                                    onInlineStreamReplace(trig, inlineAgentStream.text)
+                                } else {
+                                    onInlineStreamInsert(inlineAgentStream.text)
+                                }
+                            },
                     )
+                    if (!inlineAgentStream.streaming && !inlineAgentStream.isError && inlineAgentStream.text.isNotBlank()) {
+                        val trig = inlineAgentStream.replaceTrigger
+                        Surface(
+                            color = palette.actionKeySurface,
+                            shape = RoundedCornerShape(7.dp),
+                            modifier = Modifier.clickable {
+                                if (trig != null) {
+                                    onInlineStreamReplace(trig, inlineAgentStream.text)
+                                } else {
+                                    onInlineStreamInsert(inlineAgentStream.text)
+                                }
+                            },
+                        ) {
+                            Text(
+                                text = if (trig != null) "Replace" else "Insert",
+                                color = palette.actionKeyText,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onInlineStreamDismiss),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        CloseVectorIcon(tint = palette.keyHintText, modifier = Modifier.size(10.dp))
+                    }
                 }
             } else when (dictationState) {
                 is DictationUiState.Listening -> {
@@ -398,19 +546,41 @@ fun ActionBarStrip(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
-                        if (dictationState.actionLabel != null && dictationState.actionKind != BannerAction.NONE) {
-                            Spacer(Modifier.width(6.dp))
+                        if (dictationState.secondaryActionLabel != null && dictationState.secondaryActionKind != BannerAction.NONE) {
+                            Spacer(Modifier.width(5.dp))
                             Surface(
                                 color = palette.actionKeySurface,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.clickable { onBannerAction(dictationState.secondaryActionKind) },
+                            ) {
+                                Text(
+                                    text = dictationState.secondaryActionLabel,
+                                    color = palette.actionKeyText,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+                        if (dictationState.actionLabel != null && dictationState.actionKind != BannerAction.NONE) {
+                            Spacer(Modifier.width(5.dp))
+                            val secondaryPresent = dictationState.secondaryActionLabel != null &&
+                                dictationState.secondaryActionKind != BannerAction.NONE
+                            Surface(
+                                color = if (secondaryPresent) palette.functionalKeySurface else palette.actionKeySurface,
                                 shape = RoundedCornerShape(8.dp),
                                 modifier = Modifier.clickable { onBannerAction(dictationState.actionKind) },
                             ) {
                                 Text(
-                                    text = dictationState.actionLabel,
-                                    color = palette.actionKeyText,
-                                    fontSize = 11.sp,
+                                    text = if (secondaryPresent && dictationState.actionKind == BannerAction.USE_ANDROID_VOICE) {
+                                        "Phone Mic"
+                                    } else {
+                                        dictationState.actionLabel
+                                    },
+                                    color = if (secondaryPresent) palette.functionalKeyText else palette.actionKeyText,
+                                    fontSize = 10.5.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                                 )
                             }
                         }
@@ -452,6 +622,37 @@ fun ActionBarStrip(
                                 )
                             }
                         }
+                        inlineAgentMatch != null && !isPrivateField && pcPaired -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Surface(
+                                    color = palette.actionKeySurface,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.clickable { onInlineAgentTriggerClick(inlineAgentMatch) },
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        SparkleVectorIcon(tint = palette.actionKeyText, modifier = Modifier.size(12.dp))
+                                        Text(
+                                            text = "Ask ${inlineAgentMatch.displayName}",
+                                            color = palette.actionKeyText,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                                suggestions.take(2).forEach { item ->
+                                    SuggestionChip(item, palette, Modifier.weight(1f)) { onSuggestionClick(item) }
+                                }
+                            }
+                        }
                         pendingAiFix != null && !isPrivateField -> {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -463,12 +664,44 @@ fun ActionBarStrip(
                                     shape = RoundedCornerShape(10.dp),
                                     modifier = Modifier.clickable(enabled = !aiFixBusy) { onAiFixClick(pendingAiFix) },
                                 ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        SparkleVectorIcon(tint = palette.onAccent, modifier = Modifier.size(12.dp))
+                                        Text(
+                                            text = if (aiFixBusy) "Fixing…" else "Fix",
+                                            color = palette.onAccent,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                                suggestions.take(2).forEach { item ->
+                                    SuggestionChip(item, palette, Modifier.weight(1f)) { onSuggestionClick(item) }
+                                }
+                            }
+                        }
+                        lookBackFix != null && !isPrivateField -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Surface(
+                                    color = palette.accentSurface,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.clickable { onLookBackFixClick(lookBackFix) },
+                                ) {
                                     Text(
-                                        text = if (aiFixBusy) "✦ Fixing…" else "✦ Fix",
+                                        text = "↺ ${lookBackFix.suggestedWord}",
                                         color = palette.onAccent,
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
                                     )
                                 }
                                 suggestions.take(2).forEach { item ->
@@ -477,34 +710,83 @@ fun ActionBarStrip(
                             }
                         }
                         quickPaste != null && suggestions.all { !it.isExactTyped && !it.isAutoCorrect } && !isPrivateField -> {
+                            val showAmbient = AmbientAgentHelper.shouldOfferClipboardActions(
+                                clipText = quickPaste.text,
+                                isPrivateField = isPrivateField,
+                                pcPaired = pcPaired,
+                            )
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(32.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(palette.keySurface)
-                                    .border(0.6.dp, palette.divider, RoundedCornerShape(10.dp))
-                                    .clickable { onQuickPasteClick(quickPaste) }
-                                    .padding(horizontal = 9.dp),
+                                modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                ClipboardVectorIcon(
-                                    tint = palette.actionKeySurface,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                                Text(
-                                    text = quickPaste.text.replace('\n', ' '),
-                                    color = palette.keyText,
-                                    fontSize = 13.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(32.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(palette.keySurface)
+                                        .border(0.6.dp, palette.divider, RoundedCornerShape(10.dp))
+                                        .clickable { onQuickPasteClick(quickPaste) }
+                                        .padding(horizontal = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    ClipboardVectorIcon(
+                                        tint = palette.actionKeySurface,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                    Text(
+                                        text = quickPaste.text.replace('\n', ' '),
+                                        color = palette.keyText,
+                                        fontSize = 12.5.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                if (showAmbient) {
+                                    Surface(
+                                        color = palette.accentSurface,
+                                        shape = RoundedCornerShape(9.dp),
+                                        modifier = Modifier
+                                            .height(30.dp)
+                                            .clickable { onAmbientClipAction(quickPaste, "reply") },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                        ) {
+                                            SparkleVectorIcon(tint = palette.onAccent, modifier = Modifier.size(10.dp))
+                                            Text("Reply", color = palette.onAccent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                    Surface(
+                                        color = palette.chipSurface,
+                                        shape = RoundedCornerShape(9.dp),
+                                        modifier = Modifier
+                                            .height(30.dp)
+                                            .clickable { onAmbientClipAction(quickPaste, "summarize") },
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.padding(horizontal = 7.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text("Sum", color = palette.chipText, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                }
                             }
                         }
                         isPrivateField -> {
-                            Text("🔒 Private mode", color = palette.keyHintText, fontSize = 12.sp)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                LockVectorIcon(tint = palette.keyHintText, locked = true, modifier = Modifier.size(13.dp))
+                                Text("Private mode", color = palette.keyHintText, fontSize = 12.sp)
+                            }
                         }
                         settings.showSuggestions && suggestions.isNotEmpty() -> {
                             // Gboard / iOS-style 3-slot borderless suggestion strip:
@@ -545,38 +827,65 @@ fun ActionBarStrip(
             }
         }
 
-        // Right: Pinned Dictation Pill — tonal capsule so it complements (never fights) the Enter key
+        // Right: Pinned Dictation Pill — tonal capsule with live-synced animated waveform & optional Hold-to-Talk
         val isListening = dictationState is DictationUiState.Listening
         val isWispr = settings.dictationBackend == DictationBackendType.WISPR_FLOW
-        Box(
-            modifier = Modifier
-                .height(34.dp)
-                .clip(RoundedCornerShape(17.dp))
-                .background(
-                    when {
-                        isListening -> Color(0xFFD93025)
-                        isWispr -> palette.flowPillSurface
-                        else -> palette.accentSurface
+        val isWisprListening = isWispr && (dictationState is DictationUiState.ExternalActive || wisprOverlayState == WisprOverlayState.LISTENING)
+        val animateWave = isListening || isWisprListening || holdPressed
+        val holdStart = onDictationHoldStart
+        val holdEnd = onDictationHoldEnd
+        val pillModifier = Modifier
+            .height(if (isCoverScreen) 30.dp else 34.dp)
+            .clip(RoundedCornerShape(17.dp))
+            .background(
+                when {
+                    isListening || holdPressed -> Color(0xFFD93025)
+                    isWisprListening -> palette.actionKeySurface
+                    isWispr -> palette.flowPillSurface
+                    else -> palette.accentSurface
+                }
+            )
+            .let { base ->
+                if (settings.flowHoldToTalk && holdStart != null && holdEnd != null) {
+                    base.pointerInput(settings.flowHoldToTalk, settings.dictationBackend) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            holdPressed = true
+                            holdStart()
+                            waitForUpOrCancellation()
+                            holdPressed = false
+                            holdEnd()
+                        }
                     }
-                )
-                .combinedClickable(
-                    onClick = onDictationPress,
-                    onLongClick = onDictationLongPress,
-                )
-                .padding(horizontal = 11.dp),
+                } else {
+                    base.combinedClickable(
+                        onClick = onDictationPress,
+                        onLongClick = onDictationLongPress,
+                    )
+                }
+            }
+            .padding(horizontal = if (isCoverScreen || (isWispr && wisprOverlayState == WisprOverlayState.READY)) 9.dp else 11.dp)
+
+        Box(
+            modifier = pillModifier,
             contentAlignment = Alignment.Center,
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                val iconTint = if (isListening) Color.White else if (isWispr) palette.flowPillText else palette.onAccent
-                if (isListening) {
-                    Box(Modifier.size(9.dp).background(Color.White, RoundedCornerShape(2.dp)))
-                } else {
-                    FlowWaveformIcon(tint = iconTint, modifier = Modifier.size(width = 14.dp, height = 13.dp))
+                val iconTint = when {
+                    isListening || holdPressed -> Color.White
+                    isWisprListening -> palette.actionKeyText
+                    isWispr -> palette.flowPillText
+                    else -> palette.onAccent
                 }
-                if (!isListening) {
+                FlowWaveformIcon(
+                    tint = iconTint,
+                    animated = animateWave,
+                    modifier = Modifier.size(width = 14.dp, height = 13.dp),
+                )
+                if (!isListening && !holdPressed) {
                     Text(
                         text = when (settings.dictationBackend) {
                             DictationBackendType.WISPR_FLOW -> "Flow"
@@ -589,21 +898,43 @@ fun ActionBarStrip(
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
+                if (isWispr && wisprOverlayState == WisprOverlayState.READY && !isWisprListening && !isListening) {
+                    Box(Modifier.size(5.dp).background(Color(0xFF31D393), CircleShape))
+                }
             }
         }
     }
 }
 
-/** Panels ease up into place instead of cutting in. The keyboard itself always returns instantly. */
+/**
+ * Zero-bounce panel transition locked to the active keyboard's exact height so the chat app
+ * behind the IME never jumps vertically when switching between Keys, Emoji, Clipboard, or Agent Hub.
+ */
 @Composable
-fun PanelGlide(panel: ActivePanel, content: @Composable () -> Unit) {
+fun PanelGlide(
+    panel: ActivePanel,
+    panelHeightDp: Dp = 265.dp,
+    content: @Composable () -> Unit,
+) {
     val shown = remember(panel) { Animatable(0f) }
-    LaunchedEffect(panel) { shown.animateTo(1f, tween(durationMillis = 170, easing = FastOutSlowInEasing)) }
+    LaunchedEffect(panel) {
+        shown.animateTo(
+            targetValue = 1f,
+            animationSpec = spring(
+                dampingRatio = Spring.DampingRatioNoBouncy,
+                stiffness = Spring.StiffnessMediumLow,
+            ),
+        )
+    }
     Box(
-        Modifier.graphicsLayer {
-            alpha = shown.value
-            translationY = (1f - shown.value) * 18.dp.toPx()
-        },
+        Modifier
+            .fillMaxWidth()
+            .height(panelHeightDp)
+            .background(androidx.compose.material3.MaterialTheme.colorScheme.background)
+            .graphicsLayer {
+                alpha = shown.value.coerceIn(0f, 1f)
+                translationY = (1f - shown.value) * 10.dp.toPx()
+            },
     ) { content() }
 }
 
@@ -705,14 +1036,40 @@ private fun ClipboardVectorIcon(tint: Color, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun FlowWaveformIcon(tint: Color, modifier: Modifier = Modifier) {
+private fun FlowWaveformIcon(
+    tint: Color,
+    animated: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val animEnabled = remember { ValueAnimator.areAnimatorsEnabled() }
+    val phase = if (animated && animEnabled) {
+        val transition = rememberInfiniteTransition(label = "flow_wave")
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = (Math.PI * 2.0).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 720, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "flow_phase",
+        ).value
+    } else {
+        0f
+    }
+
     Canvas(modifier = modifier) {
-        val heights = floatArrayOf(0.42f, 0.85f, 1.0f, 0.72f, 0.38f)
-        val count = heights.size
+        val baseHeights = floatArrayOf(0.42f, 0.85f, 1.0f, 0.72f, 0.38f)
+        val count = baseHeights.size
         val barW = size.width / (count * 1.8f)
         val gap = (size.width - barW * count) / (count - 1).coerceAtLeast(1)
         val radius = CornerRadius(barW / 2f, barW / 2f)
-        heights.forEachIndexed { idx, frac ->
+        baseHeights.forEachIndexed { idx, baseFrac ->
+            val frac = if (animated && animEnabled) {
+                val wave = kotlin.math.sin(phase + idx * 1.15f)
+                (0.32f + 0.68f * ((wave + 1f) * 0.5f)).coerceIn(0.24f, 1.0f)
+            } else {
+                baseFrac
+            }
             val h = size.height * frac
             val top = (size.height - h) / 2f
             val left = idx * (barW + gap)
@@ -723,6 +1080,187 @@ private fun FlowWaveformIcon(tint: Color, modifier: Modifier = Modifier) {
                 cornerRadius = radius,
             )
         }
+    }
+}
+
+@Composable
+private fun LockVectorIcon(tint: Color, locked: Boolean, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val sw = 1.55.dp.toPx()
+        val stroke = androidx.compose.ui.graphics.drawscope.Stroke(width = sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        val bodyTop = size.height * 0.46f
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(size.width * 0.16f, bodyTop),
+            size = Size(size.width * 0.68f, size.height * 0.48f),
+            cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
+            style = stroke,
+        )
+        val archW = size.width * 0.42f
+        val archLeft = (size.width - archW) / 2f
+        drawArc(
+            color = tint,
+            startAngle = 180f,
+            sweepAngle = if (locked) 180f else 135f,
+            useCenter = false,
+            topLeft = Offset(archLeft, size.height * 0.12f),
+            size = Size(archW, size.height * 0.52f),
+            style = stroke,
+        )
+    }
+}
+
+@Composable
+private fun GearVectorIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val sw = 1.55.dp.toPx()
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val rInner = size.minDimension * 0.18f
+        val rOuter = size.minDimension * 0.34f
+        drawCircle(tint, radius = rInner, center = Offset(cx, cy), style = androidx.compose.ui.graphics.drawscope.Stroke(sw))
+        drawCircle(tint, radius = rOuter, center = Offset(cx, cy), style = androidx.compose.ui.graphics.drawscope.Stroke(sw))
+        for (i in 0 until 6) {
+            val angle = i * (Math.PI / 3.0)
+            val cos = kotlin.math.cos(angle).toFloat()
+            val sin = kotlin.math.sin(angle).toFloat()
+            drawLine(
+                tint,
+                Offset(cx + cos * rOuter, cy + sin * rOuter),
+                Offset(cx + cos * (size.minDimension * 0.46f), cy + sin * (size.minDimension * 0.46f)),
+                strokeWidth = sw * 1.15f,
+                cap = androidx.compose.ui.graphics.StrokeCap.Round,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CloseVectorIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val sw = 1.7.dp.toPx()
+        val pad = size.minDimension * 0.18f
+        drawLine(tint, Offset(pad, pad), Offset(size.width - pad, size.height - pad), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        drawLine(tint, Offset(size.width - pad, pad), Offset(pad, size.height - pad), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+    }
+}
+
+@Composable
+private fun SearchVectorIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val sw = 1.65.dp.toPx()
+        val r = size.minDimension * 0.32f
+        val c = Offset(size.width * 0.42f, size.height * 0.42f)
+        drawCircle(tint, radius = r, center = c, style = androidx.compose.ui.graphics.drawscope.Stroke(sw))
+        drawLine(
+            tint,
+            Offset(c.x + r * 0.72f, c.y + r * 0.72f),
+            Offset(size.width * 0.88f, size.height * 0.88f),
+            sw * 1.1f,
+            cap = androidx.compose.ui.graphics.StrokeCap.Round,
+        )
+    }
+}
+
+@Composable
+private fun BackspaceMiniVectorIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val sw = 1.55.dp.toPx()
+        val p = androidx.compose.ui.graphics.Path().apply {
+            moveTo(size.width * 0.08f, size.height * 0.50f)
+            lineTo(size.width * 0.34f, size.height * 0.16f)
+            lineTo(size.width * 0.92f, size.height * 0.16f)
+            lineTo(size.width * 0.92f, size.height * 0.84f)
+            lineTo(size.width * 0.34f, size.height * 0.84f)
+            close()
+        }
+        drawPath(p, color = tint, style = androidx.compose.ui.graphics.drawscope.Stroke(sw, join = androidx.compose.ui.graphics.StrokeJoin.Round))
+        val cx = size.width * 0.62f
+        val cy = size.height * 0.50f
+        val r = size.height * 0.16f
+        drawLine(tint, Offset(cx - r, cy - r), Offset(cx + r, cy + r), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        drawLine(tint, Offset(cx + r, cy - r), Offset(cx - r, cy + r), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+    }
+}
+
+@Composable
+private fun MicMiniVectorIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val sw = 1.6.dp.toPx()
+        val stroke = androidx.compose.ui.graphics.drawscope.Stroke(sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        val capW = size.width * 0.34f
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset((size.width - capW) / 2f, size.height * 0.10f),
+            size = Size(capW, size.height * 0.48f),
+            cornerRadius = CornerRadius(capW / 2f, capW / 2f),
+            style = stroke,
+        )
+        drawArc(
+            color = tint,
+            startAngle = 0f,
+            sweepAngle = 180f,
+            useCenter = false,
+            topLeft = Offset(size.width * 0.20f, size.height * 0.24f),
+            size = Size(size.width * 0.60f, size.height * 0.50f),
+            style = stroke,
+        )
+        drawLine(tint, Offset(size.width / 2f, size.height * 0.74f), Offset(size.width / 2f, size.height * 0.92f), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+    }
+}
+
+@Composable
+private fun ChatMiniVectorIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val sw = 1.55.dp.toPx()
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(size.width * 0.10f, size.height * 0.14f),
+            size = Size(size.width * 0.80f, size.height * 0.58f),
+            cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx()),
+            style = androidx.compose.ui.graphics.drawscope.Stroke(sw),
+        )
+        drawLine(tint, Offset(size.width * 0.28f, size.height * 0.72f), Offset(size.width * 0.20f, size.height * 0.88f), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        drawLine(tint, Offset(size.width * 0.44f, size.height * 0.72f), Offset(size.width * 0.20f, size.height * 0.88f), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+    }
+}
+
+@Composable
+private fun TrashMiniVectorIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val sw = 1.5.dp.toPx()
+        drawLine(tint, Offset(size.width * 0.16f, size.height * 0.26f), Offset(size.width * 0.84f, size.height * 0.26f), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        drawLine(tint, Offset(size.width * 0.38f, size.height * 0.14f), Offset(size.width * 0.62f, size.height * 0.14f), sw, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(size.width * 0.24f, size.height * 0.26f),
+            size = Size(size.width * 0.52f, size.height * 0.62f),
+            cornerRadius = CornerRadius(1.5.dp.toPx(), 1.5.dp.toPx()),
+            style = androidx.compose.ui.graphics.drawscope.Stroke(sw),
+        )
+    }
+}
+
+@Composable
+private fun GifFrameVectorIcon(tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val sw = 1.6.dp.toPx()
+        val stroke = androidx.compose.ui.graphics.drawscope.Stroke(sw)
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(size.width * 0.08f, size.height * 0.18f),
+            size = Size(size.width * 0.84f, size.height * 0.64f),
+            cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx()),
+            style = stroke,
+        )
+        // Centered crisp play triangle inside the rounded film frame
+        val tri = androidx.compose.ui.graphics.Path().apply {
+            moveTo(size.width * 0.42f, size.height * 0.35f)
+            lineTo(size.width * 0.66f, size.height * 0.50f)
+            lineTo(size.width * 0.42f, size.height * 0.65f)
+            close()
+        }
+        drawPath(tri, color = tint)
     }
 }
 
@@ -926,15 +1464,20 @@ fun DictationQuickPickerPanel(
 ) {
     Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .height(250.dp)
+            .fillMaxSize()
             .background(palette.keyboardBackground)
-            .padding(12.dp),
+            .padding(12.dp)
+            .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
             Text("DICTATION ENGINE (RIGHT BUTTON)", color = palette.actionKeySurface, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-            TextButton(onClick = onOpenSettings) { Text("⚙ Setup", color = palette.keyHintText, fontSize = 12.sp) }
+            TextButton(onClick = onOpenSettings) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    GearVectorIcon(tint = palette.keyHintText, modifier = Modifier.size(13.dp))
+                    Text("Setup", color = palette.keyHintText, fontSize = 12.sp)
+                }
+            }
         }
         DictationBackendType.entries.forEach { backend ->
             val selected = settings.dictationBackend == backend
@@ -968,21 +1511,20 @@ fun MoreToolsPanel(
     onOpenSettings: () -> Unit,
 ) {
     val tools = listOf(
-        Triple("✦", "Agent Hub", ActivePanel.AGENT_HUB),
-        Triple("☺", "Emoji", ActivePanel.EMOJI),
-        Triple("📋", "Clipboard", ActivePanel.CLIPBOARD),
-        Triple("↔", "Text Edit", ActivePanel.TEXT_EDIT),
-        Triple("🎨", "Themes", ActivePanel.THEMES),
-        Triple("⤢", "Size & Mode", ActivePanel.RESIZE),
-        Triple("⚡", "Snippets", ActivePanel.EXPANSIONS),
-        Triple("🎛", "Device", ActivePanel.DEVICE),
-        Triple("🎞", "GIFs", ActivePanel.GIF),
+        Triple("agent", "Agent Hub", ActivePanel.AGENT_HUB),
+        Triple("emoji", "Emoji", ActivePanel.EMOJI),
+        Triple("clipboard", "Clipboard", ActivePanel.CLIPBOARD),
+        Triple("text_edit", "Text Edit", ActivePanel.TEXT_EDIT),
+        Triple("themes", "Themes", ActivePanel.THEMES),
+        Triple("resize", "Size & Mode", ActivePanel.RESIZE),
+        Triple("expansions", "Snippets", ActivePanel.EXPANSIONS),
+        Triple("device", "Device", ActivePanel.DEVICE),
+        Triple("gif", "GIFs", ActivePanel.GIF),
     )
 
     Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .height(265.dp)
+            .fillMaxSize()
             .background(palette.keyboardBackground)
             .padding(10.dp),
     ) {
@@ -992,7 +1534,7 @@ fun MoreToolsPanel(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.weight(1f),
         ) {
-            items(tools) { (icon, title, panel) ->
+            items(tools) { (iconId, title, panel) ->
                 Surface(
                     color = palette.keySurface,
                     shape = RoundedCornerShape(12.dp),
@@ -1005,8 +1547,19 @@ fun MoreToolsPanel(
                         verticalArrangement = Arrangement.Center,
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Text(icon, fontSize = 18.sp, color = palette.keyText)
-                        Spacer(Modifier.height(2.dp))
+                        val tint = if (iconId == "agent") palette.actionKeySurface else palette.keyText
+                        when (iconId) {
+                            "agent" -> SparkleVectorIcon(tint = tint, modifier = Modifier.size(19.dp))
+                            "emoji" -> EmojiMiniVectorIcon(tint = tint, modifier = Modifier.size(19.dp))
+                            "clipboard" -> ClipboardVectorIcon(tint = tint, modifier = Modifier.size(19.dp))
+                            "text_edit" -> TextEditVectorIcon(tint = tint, modifier = Modifier.size(20.dp))
+                            "themes" -> ThemePaletteVectorIcon(tint = tint, modifier = Modifier.size(19.dp))
+                            "resize" -> ResizeVectorIcon(tint = tint, modifier = Modifier.size(19.dp))
+                            "expansions" -> BoltVectorIcon(tint = tint, modifier = Modifier.size(19.dp))
+                            "device" -> SlidersVectorIcon(tint = tint, modifier = Modifier.size(19.dp))
+                            else -> GifFrameVectorIcon(tint = tint, modifier = Modifier.size(20.dp))
+                        }
+                        Spacer(Modifier.height(4.dp))
                         Text(title, fontSize = 12.sp, color = palette.keyText, fontWeight = FontWeight.Medium)
                     }
                 }
@@ -1019,10 +1572,15 @@ fun MoreToolsPanel(
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.weight(1f).height(40.dp).clickable(onClick = onToggleIncognito),
             ) {
-                Box(contentAlignment = Alignment.Center) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val fg = if (incognitoOn) palette.onAccent else palette.functionalKeyText
+                    LockVectorIcon(tint = fg, locked = incognitoOn, modifier = Modifier.size(14.dp))
                     Text(
-                        if (incognitoOn) "🔒 Incognito ON" else "🔓 Incognito OFF",
-                        color = if (incognitoOn) palette.onAccent else palette.functionalKeyText,
+                        if (incognitoOn) "Incognito ON" else "Incognito OFF",
+                        color = fg,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -1033,8 +1591,12 @@ fun MoreToolsPanel(
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.weight(1f).height(40.dp).clickable(onClick = onOpenSettings),
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Text("⚙ All Settings", color = palette.functionalKeyText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    GearVectorIcon(tint = palette.functionalKeyText, modifier = Modifier.size(15.dp))
+                    Text("All Settings", color = palette.functionalKeyText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -1073,6 +1635,7 @@ fun AgentHubPanel(
     var activeAgentId by remember { mutableStateOf<String?>(null) }
     var showThread by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
+    var streamingText by remember { mutableStateOf("") }
     var hintMsg by remember { mutableStateOf<String?>(null) }
     var lastRequest by remember { mutableStateOf<AgentPromptRequest?>(null) }
     var threadTick by remember { mutableIntStateOf(0) }
@@ -1114,6 +1677,7 @@ fun AgentHubPanel(
             threadTick++
         }
         busy = true
+        streamingText = ""
 
         scope.launch {
             val contextBlock = threadStore.recentContextBlock(req.agentId)
@@ -1130,13 +1694,18 @@ fun AgentHubPanel(
                 append(req.userText)
             }
             val result = withContext(Dispatchers.IO) {
-                AgentHubClient.sendPrompt(
+                AgentHubClient.streamPrompt(
                     composedText = composed,
                     agentId = req.agentId,
                     targetEndpoint = targetUrl,
                     hubEndpoint = settings.agentHubEndpoint,
                     hubBearerToken = settings.agentHubToken,
                     knownHubEndpoints = settings.agentHubHosts,
+                    onDelta = { partial ->
+                        scope.launch(Dispatchers.Main.immediate) {
+                            streamingText = partial
+                        }
+                    },
                 )
             }
             val turn = when (result) {
@@ -1150,6 +1719,7 @@ fun AgentHubPanel(
             }
             if (recordUserTurn) threadStore.append(req.agentId, turn)
             else threadStore.replaceLastAgentTurn(req.agentId, turn)
+            streamingText = ""
             threadTick++
             busy = false
         }
@@ -1157,8 +1727,7 @@ fun AgentHubPanel(
 
     Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .height(295.dp)
+            .fillMaxSize()
             .background(palette.keyboardBackground)
             .padding(10.dp),
     ) {
@@ -1214,7 +1783,10 @@ fun AgentHubPanel(
                             Text("+ Custom", color = palette.keyText, fontSize = 12.sp)
                         }
                         TextButton(onClick = onOpenSettings, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                            Text("⚙ Setup", color = palette.keyHintText, fontSize = 12.sp)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                GearVectorIcon(tint = palette.keyHintText, modifier = Modifier.size(13.dp))
+                                Text("Setup", color = palette.keyHintText, fontSize = 12.sp)
+                            }
                         }
                     }
                 }
@@ -1257,9 +1829,7 @@ fun AgentHubPanel(
                                         }
                                     }
                                     if (!agent.isBuiltIn) {
-                                        Text(
-                                            "🗑",
-                                            fontSize = 14.sp,
+                                        Box(
                                             modifier = Modifier
                                                 .clickable {
                                                     val updated = customAgents.filterNot { it.id == agent.id }
@@ -1267,7 +1837,10 @@ fun AgentHubPanel(
                                                     onSaveCustomAgents(updated)
                                                 }
                                                 .padding(horizontal = 8.dp),
-                                        )
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            TrashMiniVectorIcon(tint = palette.keyHintText, modifier = Modifier.size(15.dp))
+                                        }
                                     }
                                     Text("›", color = palette.keyHintText, fontSize = 20.sp)
                                 }
@@ -1349,14 +1922,28 @@ fun AgentHubPanel(
                                         )
                                     },
                                 ) {
-                                    Text("💬 Ask directly", color = palette.onAccent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(10.dp), textAlign = TextAlign.Center)
+                                    Row(
+                                        modifier = Modifier.padding(10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        ChatMiniVectorIcon(tint = palette.onAccent, modifier = Modifier.size(14.dp))
+                                        Text("Ask directly", color = palette.onAccent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                    }
                                 }
                                 Surface(
                                     color = palette.actionKeySurface,
                                     shape = RoundedCornerShape(10.dp),
                                     modifier = Modifier.weight(1f).clickable { onAskAgentByVoice(id) },
                                 ) {
-                                    Text("🎙 Ask by voice", color = palette.actionKeyText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(10.dp), textAlign = TextAlign.Center)
+                                    Row(
+                                        modifier = Modifier.padding(10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        MicMiniVectorIcon(tint = palette.actionKeyText, modifier = Modifier.size(14.dp))
+                                        Text("Ask by voice", color = palette.actionKeyText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                    }
                                 }
                             }
                         }
@@ -1462,9 +2049,34 @@ fun AgentHubPanel(
                         }
                         if (busy) {
                             item {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(6.dp)) {
-                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = palette.actionKeySurface)
-                                    Text("Thinking…", color = palette.keyHintText, fontSize = 12.sp)
+                                if (streamingText.isNotEmpty()) {
+                                    Surface(
+                                        color = palette.keySurface,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .border(0.75.dp, palette.actionKeySurface.copy(alpha = 0.65f), RoundedCornerShape(10.dp)),
+                                    ) {
+                                        Column(modifier = Modifier.padding(10.dp)) {
+                                            Text(
+                                                text = "${agent?.name ?: id} • Streaming…",
+                                                color = palette.actionKeySurface,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                            Spacer(Modifier.height(2.dp))
+                                            Text(
+                                                text = "$streamingText▍",
+                                                color = palette.keyText,
+                                                fontSize = 13.sp,
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(6.dp)) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = palette.actionKeySurface)
+                                        Text("Thinking…", color = palette.keyHintText, fontSize = 12.sp)
+                                    }
                                 }
                             }
                         }
@@ -1505,7 +2117,7 @@ fun AgentHubPanel(
                             modifier = Modifier.size(40.dp).clickable(enabled = !busy) { onAskAgentByVoice(id) },
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Text("🎙", color = palette.actionKeyText, fontSize = 16.sp)
+                                MicMiniVectorIcon(tint = palette.actionKeyText, modifier = Modifier.size(18.dp))
                             }
                         }
                         Surface(
@@ -1598,8 +2210,7 @@ fun EmojiPickerPanel(
 
     Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .height(280.dp)
+            .fillMaxSize()
             .background(palette.keyboardBackground)
             .padding(8.dp),
     ) {
@@ -1620,15 +2231,19 @@ fun EmojiPickerPanel(
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    SearchVectorIcon(tint = palette.keyHintText, modifier = Modifier.size(14.dp))
                     Text(
-                        text = if (searchQuery.isBlank()) "🔍 Tap to search emoji…" else "🔍 $searchQuery",
+                        text = if (searchQuery.isBlank()) "Tap to search emoji…" else searchQuery,
                         color = if (searchQuery.isBlank()) palette.keyHintText else palette.keyText,
                         fontSize = 13.sp,
                         modifier = Modifier.weight(1f),
                     )
                     if (searchQuery.isNotBlank()) {
-                        Text("✕", color = palette.keyHintText, modifier = Modifier.clickable(onClick = onClearSearch).padding(4.dp))
+                        Box(modifier = Modifier.clickable(onClick = onClearSearch).padding(4.dp)) {
+                            CloseVectorIcon(tint = palette.keyHintText, modifier = Modifier.size(11.dp))
+                        }
                     }
                 }
             }
@@ -1649,7 +2264,7 @@ fun EmojiPickerPanel(
                 modifier = Modifier.size(38.dp).clickable(onClick = onBackspace),
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    Text("⌫", color = palette.functionalKeyText, fontSize = 18.sp)
+                    BackspaceMiniVectorIcon(tint = palette.functionalKeyText, modifier = Modifier.size(19.dp))
                 }
             }
         }
@@ -1766,8 +2381,7 @@ fun ClipboardPanel(
     val clips = store.items
     Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .height(265.dp)
+            .fillMaxSize()
             .background(palette.keyboardBackground)
             .padding(10.dp),
     ) {
@@ -1881,10 +2495,10 @@ fun TextEditPanel(
 ) {
     Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .height(245.dp)
+            .fillMaxSize()
             .background(palette.keyboardBackground)
-            .padding(12.dp),
+            .padding(12.dp)
+            .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text("TEXT EDITING", color = palette.actionKeySurface, fontWeight = FontWeight.Bold, fontSize = 13.sp, letterSpacing = 1.sp)
@@ -1935,10 +2549,10 @@ fun DeviceControlPanel(palette: KeyboardPalette) {
 
     Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .height(250.dp)
+            .fillMaxSize()
             .background(palette.keyboardBackground)
-            .padding(12.dp),
+            .padding(12.dp)
+            .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text("DEVICE CONTROLS", color = palette.actionKeySurface, fontWeight = FontWeight.Bold, fontSize = 13.sp, letterSpacing = 1.sp)
@@ -1982,12 +2596,12 @@ fun ResizeAndModePanel(
     onHeightScaleChange: (Float) -> Unit,
     onBottomPaddingChange: (Float) -> Unit,
     onToggleNumberRow: (Boolean) -> Unit,
+    onToggleCoverProfile: (Boolean) -> Unit = {},
     onReset: () -> Unit,
 ) {
     Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .height(280.dp)
+            .fillMaxSize()
             .background(palette.keyboardBackground)
             .padding(12.dp)
             .verticalScroll(rememberScrollState()),
@@ -2030,6 +2644,10 @@ fun ResizeAndModePanel(
             Text("Dedicated Number Row", color = palette.keyText, fontSize = 13.sp)
             Switch(checked = settings.showNumberRow, onCheckedChange = onToggleNumberRow)
         }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("Auto-compact on cover screen", color = palette.keyText, fontSize = 13.sp)
+            Switch(checked = settings.autoCoverScreenProfile, onCheckedChange = onToggleCoverProfile)
+        }
     }
 }
 
@@ -2046,8 +2664,7 @@ fun ThemeQuickPickerPanel(
 ) {
     Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .height(275.dp)
+            .fillMaxSize()
             .background(palette.keyboardBackground)
             .padding(12.dp)
             .verticalScroll(rememberScrollState()),
@@ -2098,8 +2715,7 @@ fun TextExpansionsPanel(
 
     Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .height(270.dp)
+            .fillMaxSize()
             .background(palette.keyboardBackground)
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -2167,8 +2783,7 @@ fun GifPickerPanel(
 
     Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .height(265.dp)
+            .fillMaxSize()
             .background(palette.keyboardBackground)
             .padding(10.dp),
     ) {
