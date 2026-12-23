@@ -320,6 +320,7 @@ object PrefKeys {
     val EMOJI_SKIN_TONE = stringPreferencesKey("emoji_skin_tone")
     val TOUCH_MODEL_JSON = stringPreferencesKey("touch_model_v2_json")
     val TYPING_STATS_JSON = stringPreferencesKey("typing_stats_v2_json")
+    val LEARNED_MODEL_JSON = stringPreferencesKey("learned_model_v2_json")
 }
 
 class KeyboardPrefsStore(private val context: Context) {

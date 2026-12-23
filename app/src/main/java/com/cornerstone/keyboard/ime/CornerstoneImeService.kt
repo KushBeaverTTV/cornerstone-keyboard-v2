@@ -198,6 +198,7 @@ class CornerstoneImeService :
     private var keyGeometry: KeyGeometry? = null
     private var statsSaveJob: Job? = null
     private var touchSaveJob: Job? = null
+    private var learnedSaveJob: Job? = null
 
     // Non-blocking suggestion pipeline (off main thread, instant sync fallback on commit)
     private var suggestJob: Job? = null
@@ -499,6 +500,7 @@ class CornerstoneImeService :
             syncPcDictationProfileBackground()
             touchModel.restore(prefsStore.read(PrefKeys.TOUCH_MODEL_JSON) ?: "")
             typingStats.restore(prefsStore.read(PrefKeys.TYPING_STATS_JSON) ?: "")
+            predictionEngine.restoreLearned(prefsStore.read(PrefKeys.LEARNED_MODEL_JSON) ?: "")
             neuralSwipeEngine.warmTrie(predictionEngine)
             val neuralReady = neuralSwipeEngine.initBlocking()
             SwipeDiagLog.record(
@@ -1354,6 +1356,10 @@ class CornerstoneImeService :
                         if (undo.kind == UndoKind.AUTO_CORRECT) {
                             typingStats.recordAutoCorrect(applied = false)
                             lastWordUserLocked = true
+                            if (!inputSnapshot.isPrivateField && !settings.incognitoMode && undo.originalText.isNotBlank()) {
+                                predictionEngine.confirmUserWord(undo.originalText)
+                                scheduleLearnedSave()
+                            }
                         }
                         composingTapPoints.clear()
                         pendingCleanTouchSamples.clear()
@@ -1423,10 +1429,11 @@ class CornerstoneImeService :
         lastCommittedVoiceText = null
         pendingVoiceAgentId = null
         internalInputRequest = null
-        // Keyboard hide = a natural flush point for learned touch data & stats
+        // Keyboard hide = a natural flush point for learned touch data, vocabulary & stats
         serviceScope.launch {
             prefsStore.set(PrefKeys.TYPING_STATS_JSON, typingStats.serialize())
             prefsStore.set(PrefKeys.TOUCH_MODEL_JSON, touchModel.serialize())
+            prefsStore.set(PrefKeys.LEARNED_MODEL_JSON, predictionEngine.serializeLearned())
         }
         if (lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
             lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
@@ -1528,6 +1535,9 @@ class CornerstoneImeService :
             lastPreviousWord,
             inputSnapshot.isPrivateField || settings.incognitoMode,
         )
+        if (!inputSnapshot.isPrivateField && !settings.incognitoMode) {
+            scheduleLearnedSave()
+        }
         lastPrevPrevWord = lastPreviousWord
         lastPreviousWord = word
         lastWordUserLocked = userLocked
@@ -1557,6 +1567,14 @@ class CornerstoneImeService :
         touchSaveJob = serviceScope.launch {
             delay(10_000L)
             prefsStore.set(PrefKeys.TOUCH_MODEL_JSON, touchModel.serialize())
+        }
+    }
+
+    private fun scheduleLearnedSave() {
+        if (learnedSaveJob?.isActive == true) return
+        learnedSaveJob = serviceScope.launch {
+            delay(10_000L)
+            prefsStore.set(PrefKeys.LEARNED_MODEL_JSON, predictionEngine.serializeLearned())
         }
     }
 

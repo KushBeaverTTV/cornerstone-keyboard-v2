@@ -168,4 +168,50 @@ class RealWorldAutocorrectTest {
         report.writeText("Passed ${cases.size - misses.size}/${cases.size}\nMisses:\n${misses.joinToString("\n")}\n")
         assertTrue("Too many fat-finger misses (${misses.size}/${cases.size}):\n${misses.joinToString("\n")}", misses.size <= 15)
     }
+
+    @Test
+    fun deadCenterTapsOnValidEverydayWordsAreNeverAutoTruncated() {
+        val engine = loadEngine()
+        val centers = buildMap<Char, Pair<Float, Float>> {
+            val rows = listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")
+            val offsets = listOf(0f, 0.45f, 1.35f)
+            rows.forEachIndexed { r, row ->
+                row.forEachIndexed { c, ch ->
+                    put(ch, ((c + offsets[r] + 0.5f) / 10f) to ((r + 0.5f) / 4f))
+                }
+            }
+        }
+        val geom = com.cornerstone.keyboard.predict.KeyGeometry(centers, keyWidthNorm = 0.10f, keyHeightNorm = 0.25f)
+        val validWords = listOf(
+            "folder", "peach", "router", "shaving", "stormy", "listens",
+            "creamy", "taps", "pics", "codex", "swiped", "phoned", "nap", "dune", "dart",
+        )
+        for (word in validWords) {
+            val taps = word.map { ch ->
+                val (x, y) = centers.getValue(ch)
+                com.cornerstone.keyboard.predict.TapPoint(x, y)
+            }
+            val got = engine.suggest(
+                composingWord = word,
+                previousWord = null,
+                autoCorrectEnabled = true,
+                tapPoints = taps,
+                keyGeometry = geom,
+            ).autoCorrectWord
+            assertNull("Dead-center valid word '$word' must not be autocorrected (got $got)", got)
+        }
+    }
+
+    @Test
+    fun confirmedUserWordsPersistAcrossRestartsAndStopAutocorrecting() {
+        val engine = loadEngine()
+        engine.confirmUserWord("gboard")
+        engine.confirmUserWord("thock")
+        val saved = engine.serializeLearned()
+
+        val fresh = loadEngine()
+        fresh.restoreLearned(saved)
+        assertNull(fresh.suggest("gboard", previousWord = null, autoCorrectEnabled = true).autoCorrectWord)
+        assertNull(fresh.suggest("thock", previousWord = null, autoCorrectEnabled = true).autoCorrectWord)
+    }
 }

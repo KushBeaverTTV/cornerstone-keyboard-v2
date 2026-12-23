@@ -1,6 +1,7 @@
 package com.cornerstone.keyboard.predict
 
 import android.content.Context
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlin.math.abs
@@ -294,8 +295,93 @@ class PredictionEngine {
         out
     }
 
+    @Serializable
+    private data class LearnedModelSnapshot(
+        val unigrams: Map<String, Int> = emptyMap(),
+        val bigrams: Map<String, Map<String, Int>> = emptyMap(),
+    )
+
     private fun isPersonalWord(lowerWord: String): Boolean = synchronized(this) {
         lowerWord in personalWordsLower
+    }
+
+    private fun isLearnedWord(lowerWord: String): Boolean = synchronized(this) {
+        (learnedUnigrams[lowerWord] ?: 0) > 0
+    }
+
+    /**
+     * Immediately learn a word the user explicitly confirmed (e.g. by undoing an autocorrect)
+     * so the keyboard stops fighting them on slang, names, and tech terms.
+     */
+    fun confirmUserWord(word: String, isPrivate: Boolean = false) {
+        if (isPrivate) return
+        val clean = word.trim()
+        if (clean.length < 2 || clean.length > 32 || !clean.all { it.isLetter() || it == '\'' }) return
+        val lower = clean.lowercase()
+        if (lower in blacklist) return
+        synchronized(this) {
+            val prev = learnedUnigrams[lower] ?: 0
+            learnedUnigrams[lower] = maxOf(prev + 1, 2)
+            if (lower !in entriesByLower) {
+                addDictionaryWordInternal(clean, LEARNED_WORD_FREQ, indexDeletes = true)
+            }
+            vocabularyVersion++
+        }
+    }
+
+    fun serializeLearned(): String = synchronized(this) {
+        val topUni = learnedUnigrams.entries
+            .sortedByDescending { it.value }
+            .take(MAX_PERSISTED_UNIGRAMS)
+            .associate { it.key to it.value }
+        val topBi = learnedBigrams.entries
+            .mapNotNull { (prev, map) ->
+                val kept = map.entries
+                    .sortedByDescending { it.value }
+                    .take(8)
+                    .associate { it.key to it.value }
+                if (kept.isEmpty()) null else prev to kept
+            }
+            .sortedByDescending { (_, m) -> m.values.sum() }
+            .take(MAX_PERSISTED_BIGRAM_HEADS)
+            .toMap()
+        json.encodeToString(LearnedModelSnapshot(unigrams = topUni, bigrams = topBi))
+    }
+
+    fun restoreLearned(raw: String) {
+        if (raw.isBlank()) return
+        val decoded = try {
+            json.decodeFromString<LearnedModelSnapshot>(raw)
+        } catch (_: Throwable) {
+            return
+        }
+        synchronized(this) {
+            var changed = false
+            for ((word, count) in decoded.unigrams) {
+                val lower = word.trim().lowercase()
+                if (lower.length < 2 || count <= 0 || lower in blacklist) continue
+                val merged = maxOf(learnedUnigrams[lower] ?: 0, count)
+                learnedUnigrams[lower] = merged
+                if (merged >= 2 && lower !in entriesByLower) {
+                    addDictionaryWordInternal(lower, LEARNED_WORD_FREQ, indexDeletes = true)
+                    changed = true
+                }
+            }
+            for ((prev, followers) in decoded.bigrams) {
+                val p = prev.trim().lowercase()
+                if (p.isEmpty()) continue
+                val dest = learnedBigrams.getOrPut(p) { mutableMapOf() }
+                for ((next, count) in followers) {
+                    val n = next.trim()
+                    if (n.isEmpty() || count <= 0 || n.lowercase() in blacklist) continue
+                    dest[n] = maxOf(dest[n] ?: 0, count)
+                }
+            }
+            if (changed) {
+                if (bucketsDirty) sortDirtyBucketsLocked()
+                vocabularyVersion++
+            }
+        }
     }
 
     fun recordCommittedWord(word: String, previousWord: String?, isPrivate: Boolean) {
@@ -421,6 +507,7 @@ class PredictionEngine {
         val isBlacklisted = synchronized(this) { lower in blacklist }
         val isKnownExact = exactEntry != null && !isBlacklisted
         val isPersonal = isPersonalWord(lower)
+        val isLearned = isLearnedWord(lower)
         val exactFreq = exactEntry?.frequency ?: 0L
         val exactBigramCount = if (prevLower != null) bigramCountFor(prevLower, lower) else 0L
         val exactContextBoost = contextBoostFor(lower, prevLower)
@@ -433,7 +520,7 @@ class PredictionEngine {
         val shortcutNeedsContext = lower == "ill" || lower == "id" || lower == "lets"
         val shortcutContextAllowed = !shortcutNeedsContext || isContextualShortcut(lower, prevLower)
         val directShortcut = resolveDirectShortcut(lower, prevLower)?.takeIf { shortcut ->
-            !isPersonal && !isBlacklisted && !preserveTypedForm && !preserveAmbiguousWord &&
+            !isPersonal && !isLearned && !isBlacklisted && !preserveTypedForm && !preserveAmbiguousWord &&
                 shortcut.lowercase() !in blacklist && shortcutContextAllowed &&
                 (!isKnownExact || shortcutNeedsContext)
         }
@@ -497,12 +584,15 @@ class PredictionEngine {
         val bestFuzzy = fuzzyMatches.firstOrNull()
         val hasPersonalPrefix = prefixMatches.any { isPersonalWord(it.lower) }
 
-        // Check whether a rare exact word should be overridden by a much more common adjacent typo.
-        // Works both with live touch coordinates and (slightly stricter) without them.
-        val overridesRareWord = isKnownExact && !isCommonExact && !isPersonal && !preserveTypedForm &&
+        // Check whether a rare exact word should be overridden by an overwhelmingly more common
+        // same-length adjacent-key typo (e.g. "tome" -> "time", "goof" -> "good"). Never allow
+        // 1-delete/insert truncation (0.92) to rewrite real words like "folder", "peach", "router",
+        // "creamy", or "taps", and never override a word the user has already confirmed.
+        val overridesRareWord = isKnownExact && !isCommonExact && !isPersonal && !isLearned && !preserveTypedForm &&
             bestFuzzy != null &&
-            bestFuzzy.distance <= (if (activeTaps != null) 1.05 else 0.85) &&
-            bestFuzzy.entry.frequency >= (exactFreq * 20L).coerceAtLeast(35_000L)
+            bestFuzzy.entry.lower.length == lower.length &&
+            bestFuzzy.distance <= (if (activeTaps != null) 0.58 else 0.62) &&
+            bestFuzzy.entry.frequency >= (exactFreq * 80L).coerceAtLeast(80_000L)
 
         // Check whether a real common exact word should be overridden by overwhelming bigram context.
         // Without live touch coordinates (e.g. dead-center tap / tests), require extreme bigram evidence
@@ -512,7 +602,7 @@ class PredictionEngine {
             lower.length == 2 -> 25_000_000L
             else -> 40_000_000L
         }
-        val overridesRealWordByContext = isCommonExact && !isPersonal && !preserveTypedForm &&
+        val overridesRealWordByContext = isCommonExact && !isPersonal && !isLearned && !preserveTypedForm &&
             lower.length >= 2 && prevLower != null &&
             exactBigramCount == 0L &&
             exactContextBoost == 0.0 &&
@@ -1142,6 +1232,8 @@ class PredictionEngine {
     companion object {
         private const val PERSONAL_WORD_FREQ = 35_000_000L
         private const val LEARNED_WORD_FREQ = 12_000_000L
+        private const val MAX_PERSISTED_UNIGRAMS = 500
+        private const val MAX_PERSISTED_BIGRAM_HEADS = 250
         private const val RARE_WORD_THRESHOLD = 4_000L
         private const val DELETE_BUCKET_CAP = 24
         private const val LEARNED_CONTEXT_BOOST = 3.2

@@ -58,6 +58,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -96,9 +98,12 @@ import kotlinx.coroutines.withContext
 class SettingsActivity : ComponentActivity() {
 
     private lateinit var prefsStore: KeyboardPrefsStore
+    private var permissionRefreshTick by mutableIntStateOf(0)
 
     private val micPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+            permissionRefreshTick++
+        }
 
     private val exportBackupLauncher =
         registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
@@ -152,6 +157,7 @@ class SettingsActivity : ComponentActivity() {
                     settings = settings,
                     palette = palette,
                     prefsStore = prefsStore,
+                    permissionRefreshTick = permissionRefreshTick,
                     onRequestMicPermission = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
                     onExportBackup = { exportBackupLauncher.launch("cornerstone-keyboard-backup.json") },
                     onImportBackup = { importBackupLauncher.launch(arrayOf("application/json", "*/*")) },
@@ -178,6 +184,7 @@ private fun CornerstoneSettingsRoot(
     settings: KeyboardSettings,
     palette: KeyboardPalette,
     prefsStore: KeyboardPrefsStore,
+    permissionRefreshTick: Int,
     onRequestMicPermission: () -> Unit,
     onExportBackup: () -> Unit,
     onImportBackup: () -> Unit,
@@ -188,6 +195,11 @@ private fun CornerstoneSettingsRoot(
     var selectedTab by remember { mutableIntStateOf(0) }
     var refreshTick by remember { mutableIntStateOf(0) }
     var liveRoster by remember { mutableStateOf<Map<String, AgentLiveStatus>?>(null) }
+    val scrollState = rememberScrollState()
+
+    LaunchedEffect(selectedTab) {
+        scrollState.scrollTo(0)
+    }
 
     DisposableEffect(lifecycleOwner) {
         val obs = LifecycleEventObserver { _, event ->
@@ -203,9 +215,9 @@ private fun CornerstoneSettingsRoot(
         }
     }
 
-    val imeStatus = remember(refreshTick) { readImeStatus(context) }
-    val wisprDiag = remember(refreshTick) { WisprFlowBridge.inspect(context) }
-    val hasMicPerm = remember(refreshTick) {
+    val imeStatus = remember(refreshTick, selectedTab) { readImeStatus(context) }
+    val wisprDiag = remember(refreshTick, selectedTab) { WisprFlowBridge.inspect(context) }
+    val hasMicPerm = remember(refreshTick, selectedTab, permissionRefreshTick) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     }
 
@@ -250,7 +262,7 @@ private fun CornerstoneSettingsRoot(
         Column(
             modifier = Modifier
                 .weight(1f)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -688,7 +700,9 @@ private fun DictationTab(
     SectionCard("WISPR FLOW", palette) {
         StatusRow("Wispr Flow installed", wisprDiag.installed, palette)
         StatusRow("Wispr accessibility enabled", wisprDiag.wisprAccessibilityEnabled, palette)
-        StatusRow("Legacy link connected (optional)", wisprDiag.bridgeConnected, palette)
+        if (settings.wisprLegacyBubbleTap) {
+            StatusRow("Legacy link connected", wisprDiag.bridgeConnected, palette)
+        }
         Spacer(Modifier.height(6.dp))
         Text(
             "Wispr accessibility is required. When enabled, Flow uses Wispr's exported bubble link (verified on Wispr 2.9.1) or your custom intent; otherwise Cornerstone opens Wispr setup. Wispr may show its home screen first: go back to your text field, then tap the Flow Bubble. Cornerstone never claims dictation is listening without confirmation.",
@@ -744,12 +758,11 @@ private fun DictationTab(
             modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(6.dp))
-        OutlinedTextField(
+        SecretTextField(
             value = pcToken,
             onValueChange = { pcToken = it; scope.launch { prefsStore.set(PrefKeys.PC_DICTATION_TOKEN, it) } },
-            label = { Text("PC Bridge Token (auto-paired)") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
+            label = "PC Bridge Token (auto-paired)",
+            palette = palette,
         )
         Spacer(Modifier.height(8.dp))
         Button(
@@ -813,12 +826,11 @@ private fun AgentsTab(
             modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(6.dp))
-        OutlinedTextField(
+        SecretTextField(
             value = token,
             onValueChange = { token = it; scope.launch { prefsStore.set(PrefKeys.AGENT_HUB_TOKEN, it) } },
-            label = { Text("Hub Bearer Token (auto-paired)") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
+            label = "Hub Bearer Token (auto-paired)",
+            palette = palette,
         )
         Spacer(Modifier.height(8.dp))
         Button(
@@ -845,20 +857,18 @@ private fun AgentsTab(
         ToggleRow("Offer ✦ Fix chip at sentence end", settings.aiFixEnabled, palette) { scope.launch { prefsStore.set(PrefKeys.AI_FIX_ENABLED, it) } }
         ToggleRow("Use live PC Hub /fix (falls back offline automatically)", settings.aiFixOnlineEnabled, palette) { scope.launch { prefsStore.set(PrefKeys.AI_FIX_ONLINE_ENABLED, it) } }
         Spacer(Modifier.height(6.dp))
-        OutlinedTextField(
+        SecretTextField(
             value = giphy,
             onValueChange = { giphy = it; scope.launch { prefsStore.set(PrefKeys.GIPHY_API_KEY, it) } },
-            label = { Text("GIPHY API Key (optional)") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
+            label = "GIPHY API Key (optional)",
+            palette = palette,
         )
         Spacer(Modifier.height(6.dp))
-        OutlinedTextField(
+        SecretTextField(
             value = klipy,
             onValueChange = { klipy = it; scope.launch { prefsStore.set(PrefKeys.KLIPY_API_KEY, it) } },
-            label = { Text("Klipy API Key (optional)") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
+            label = "Klipy API Key (optional)",
+            palette = palette,
         )
     }
 }
@@ -894,6 +904,37 @@ private fun ToggleRow(label: String, checked: Boolean, palette: KeyboardPalette,
         Text(label, color = palette.keyText, fontSize = 13.sp, modifier = Modifier.weight(1f).padding(end = 8.dp))
         Switch(checked = checked, onCheckedChange = onChange)
     }
+}
+
+@Composable
+private fun SecretTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    palette: KeyboardPalette,
+) {
+    var revealed by remember { mutableStateOf(false) }
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        singleLine = true,
+        visualTransformation = if (revealed) VisualTransformation.None else PasswordVisualTransformation(),
+        trailingIcon = {
+            if (value.isNotEmpty()) {
+                Text(
+                    text = if (revealed) "Hide" else "Show",
+                    color = palette.actionKeySurface,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clickable { revealed = !revealed }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+            }
+        },
+        modifier = Modifier.fillMaxWidth(),
+    )
 }
 
 @Composable
