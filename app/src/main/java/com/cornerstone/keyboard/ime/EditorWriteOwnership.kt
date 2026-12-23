@@ -33,14 +33,19 @@ object EditorWriteOwnership {
             expected.incognito == current.incognito
     }
 
-    /** A delayed write must target the same editor and the exact same complete text snapshot. */
+    /** A delayed write must target the same editor and an unchanged verified text snapshot. */
     fun canWrite(expected: EditorWriteOwner, current: EditorWriteOwner): Boolean {
         if (!sameContext(expected, current)) return false
         // Async work must never write into an IME-native search/draft field.
         if (expected.requestToken != null || current.requestToken != null) return false
         val before = expected.editorSnapshot ?: return false
         val now = current.editorSnapshot ?: return false
-        return before.isComplete && now.isComplete && before == now
+        if (!before.isUsableForTyping || !now.isUsableForTyping) return false
+        if (before.isComplete && now.isComplete) return before == now
+        return before.selectionStart == now.selectionStart &&
+            before.selectionEnd == now.selectionEnd &&
+            before.textBefore == now.textBefore &&
+            before.textAfter == now.textAfter
     }
 }
 
@@ -76,17 +81,29 @@ object EditorWriteDelta {
         deletedCodeUnits: Int,
     ): Boolean {
         if (before == null || after == null || deletedCodeUnits <= 0 ||
-            !before.isComplete || !after.isComplete ||
             before.contextChars != after.contextChars ||
-            before.selectionStart != before.selectionEnd || before.selectionStart < 0 ||
-            deletedCodeUnits > before.selectionStart ||
+            !before.selectionCollapsed || !after.selectionCollapsed ||
             deletedCodeUnits > before.textBefore.length
         ) return false
-        return after.extractedLength == before.extractedLength - deletedCodeUnits &&
-            after.selectionStart == before.selectionStart - deletedCodeUnits &&
-            after.selectionEnd == after.selectionStart &&
-            after.textBefore == before.textBefore.dropLast(deletedCodeUnits) &&
-            after.textAfter == before.textAfter &&
-            after.extractedFingerprint != before.extractedFingerprint
+        if (before.isComplete && after.isComplete) {
+            if (deletedCodeUnits > before.selectionStart) return false
+            return after.extractedLength == before.extractedLength - deletedCodeUnits &&
+                after.selectionStart == before.selectionStart - deletedCodeUnits &&
+                after.selectionEnd == after.selectionStart &&
+                after.textBefore == before.textBefore.dropLast(deletedCodeUnits) &&
+                after.textAfter == before.textAfter &&
+                after.extractedFingerprint != before.extractedFingerprint
+        }
+        if (before.isUsableForTyping && after.isUsableForTyping) {
+            if (after.textAfter != before.textAfter) return false
+            val kept = before.textBefore.dropLast(deletedCodeUnits)
+            return if (before.textBefore.length < before.contextChars) {
+                after.textBefore == kept
+            } else {
+                kept.isNotEmpty() && after.textBefore.endsWith(kept) &&
+                    after.textBefore.length <= before.textBefore.length
+            }
+        }
+        return false
     }
 }

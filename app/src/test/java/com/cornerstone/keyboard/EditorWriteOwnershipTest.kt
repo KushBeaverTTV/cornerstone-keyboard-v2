@@ -99,6 +99,55 @@ class EditorWriteOwnershipTest {
         assertFalse(EditorWriteDelta.expectedDeletion(before, expected, 6))
     }
 
+    @Test
+    fun contextFallbackEditorsAllowVerifiedPasteAndDeletion() {
+        val before = EditorSnapshot.createContextFallback(
+            textBefore = "im gonna fix it. ",
+            textAfter = "",
+            hasSelection = false,
+            contextChars = 80,
+        )
+        val same = EditorSnapshot.createContextFallback(
+            textBefore = "im gonna fix it. ",
+            textAfter = "",
+            hasSelection = false,
+            contextChars = 80,
+        )
+        val changed = EditorSnapshot.createContextFallback(
+            textBefore = "im gonna fix it. extra",
+            textAfter = "",
+            hasSelection = false,
+            contextChars = 80,
+        )
+        assertTrue(EditorWriteOwnership.canWrite(owner(editorSnapshot = before), owner(editorSnapshot = same)))
+        assertFalse(EditorWriteOwnership.canWrite(owner(editorSnapshot = before), owner(editorSnapshot = changed)))
+
+        val afterDelete = EditorSnapshot.createContextFallback(
+            textBefore = "",
+            textAfter = "",
+            hasSelection = false,
+            contextChars = 80,
+        )
+        assertTrue(EditorWriteDelta.expectedDeletion(before, afterDelete, before.textBefore.length))
+        assertFalse(EditorWriteDelta.expectedDeletion(before, changed, 5))
+
+        // Long truncated window (length == contextChars): deleting suffix shifts earlier chars into the front.
+        val longBefore = EditorSnapshot.createContextFallback(
+            textBefore = "0123456789abcdef",
+            textAfter = "!",
+            hasSelection = false,
+            contextChars = 16,
+        )
+        val longAfter = EditorSnapshot.createContextFallback(
+            textBefore = "xyz0123456789abc",
+            textAfter = "!",
+            hasSelection = false,
+            contextChars = 16,
+        )
+        assertTrue(EditorWriteDelta.expectedDeletion(longBefore, longAfter, 3))
+        assertFalse(EditorWriteDelta.expectedDeletion(longBefore, longAfter.copy(textAfter = "?"), 3))
+    }
+
     private companion object {
         val connection = Any()
     }

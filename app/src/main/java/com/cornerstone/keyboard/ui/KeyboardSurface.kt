@@ -559,9 +559,12 @@ private fun KeyGridSurface(
                     // Touch time and frame time share one clock, so animations start from the touch itself.
                     fun syncPressedVisuals(uptimeMs: Long) {
                         val now = uptimeMs * 1_000_000L
-                        val held = pointers.values.mapTo(HashSet(4)) { it.key.spec.id }
+                        val held = pointers.values
+                            .filter { it.mode != PointerMode.SWIPE }
+                            .mapTo(HashSet(4)) { it.key.spec.id }
                         for (id in pressedNow) if (id !in held) motion.release(id, now)
                         for (track in pointers.values) {
+                            if (track.mode == PointerMode.SWIPE) continue
                             val spec = track.key.spec
                             if (spec.id in pressedNow) continue
                             val bubble = currentSettings.showKeyPreview && track.mode == PointerMode.TAP &&
@@ -585,10 +588,11 @@ private fun KeyGridSurface(
                     }
 
                     /** Start the visible trail from the samples already collected since touch-down. */
-                    fun startTrail(track: ActivePointer) {
+                    fun startTrail(track: ActivePointer, uptimeMs: Long) {
                         ribbon.clear()
                         track.tracker.forEachSample { x, y, t -> ribbon.add(x, y, t) }
                         motion.hideBubble(track.key.spec.id)
+                        syncPressedVisuals(uptimeMs)
                         wake.trySend(Unit)
                     }
 
@@ -773,7 +777,7 @@ private fun KeyGridSurface(
                                                     track.tracker.addSample(pos.x, pos.y, tMs = change.uptimeMillis, force = true)
                                                 }
                                                 if (canPromoteToSwipe && track.tracker.shouldCommitAsSwipe(minSwipeCommitPx)) {
-                                                    startTrail(track)
+                                                    startTrail(track, change.uptimeMillis)
                                                     val pts = track.tracker.toNormalizedSwipePoints(boardWidthPx, boardHeightPx)
                                                     currentOnSwipeFinished(pts, currentCenters, track.downKey.spec)
                                                 } else {
@@ -899,7 +903,7 @@ private fun KeyGridSurface(
                                                     }
                                                     track.timerJob?.cancel()
                                                     track.mode = PointerMode.SWIPE
-                                                    startTrail(track)
+                                                    startTrail(track, change.uptimeMillis)
                                                     currentOnTickHaptic()
                                                     val nowMs = System.currentTimeMillis()
                                                     track.lastPreviewSentMs = nowMs
@@ -954,7 +958,7 @@ private fun KeyGridSurface(
                                             ) {
                                                 activePopupKey = null
                                                 track.mode = PointerMode.SWIPE
-                                                startTrail(track)
+                                                startTrail(track, change.uptimeMillis)
                                                 currentOnTickHaptic()
                                             } else {
                                                 val popups = track.key.spec.popups

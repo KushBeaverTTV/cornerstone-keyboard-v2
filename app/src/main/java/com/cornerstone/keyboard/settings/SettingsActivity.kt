@@ -331,15 +331,18 @@ private fun SetupTab(
 
     SectionCard("2. CONNECT WISPR FLOW (RIGHT BUTTON)", palette) {
         StatusRow("Wispr Flow app installed", wisprDiag.installed, palette)
-        StatusRow("Cornerstone Wispr Link enabled", wisprDiag.bridgeEnabled, palette)
-        StatusRow("Link connected right now", wisprDiag.bridgeConnected, palette)
+        StatusRow("Wispr accessibility enabled", wisprDiag.wisprAccessibilityEnabled, palette)
+        if (settings.wisprLegacyBubbleTap) {
+            StatusRow("Legacy Wispr Link enabled", wisprDiag.bridgeEnabled, palette)
+            StatusRow("Legacy Link connected right now", wisprDiag.bridgeConnected, palette)
+        }
         Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Button(
                 onClick = { WisprFlowBridge.openAccessibilitySettings(context) },
                 colors = ButtonDefaults.buttonColors(containerColor = palette.actionKeySurface, contentColor = palette.actionKeyText),
                 modifier = Modifier.weight(1f),
-            ) { Text("Enable Wispr Link") }
+            ) { Text("Accessibility") }
             OutlinedButton(
                 onClick = { onRefresh(); showDiagnostics = !showDiagnostics },
                 modifier = Modifier.weight(1f),

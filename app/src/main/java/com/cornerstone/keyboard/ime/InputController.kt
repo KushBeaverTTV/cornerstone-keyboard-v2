@@ -107,6 +107,8 @@ class InputController(
         lastUndoneOriginalWord = null
         lastShiftTapMs = 0L
         lastSpaceTapMs = 0L
+        undoBuffer.clear()
+        redoBuffer.clear()
         val isSensitive = noPersonalizedLearning || fieldContext == FieldContext.PASSWORD
         val isPrivate = settings.incognitoMode || isSensitive
 
@@ -137,6 +139,10 @@ class InputController(
 
     /** Merge the service's latest privacy state before any controller work or callback. */
     fun syncPrivacy(isPrivateField: Boolean, isSensitiveField: Boolean): InputSnapshot {
+        if (isPrivateField) {
+            undoBuffer.clear()
+            redoBuffer.clear()
+        }
         val next = snapshot.copy(
             isPrivateField = isPrivateField,
             isSensitiveField = isSensitiveField,
@@ -472,6 +478,7 @@ class InputController(
     }
 
     fun recordUndoPoint(bridge: InputBridge) {
+        if (snapshot.isPrivateField) return
         val before = bridge.getTextBeforeCursor(400)
         if (undoBuffer.lastOrNull() != before) {
             undoBuffer.addLast(before)
@@ -481,7 +488,11 @@ class InputController(
     }
 
     fun performUndo(bridge: InputBridge): Boolean {
+        if (snapshot.isPrivateField) return false
         val current = bridge.getTextBeforeCursor(400)
+        while (undoBuffer.lastOrNull() == current) {
+            undoBuffer.removeLast()
+        }
         val previous = undoBuffer.removeLastOrNull() ?: return false
         finishComposition(bridge)
         redoBuffer.addLast(current)
@@ -492,7 +503,11 @@ class InputController(
     }
 
     fun performRedo(bridge: InputBridge): Boolean {
+        if (snapshot.isPrivateField) return false
         val current = bridge.getTextBeforeCursor(400)
+        while (redoBuffer.lastOrNull() == current) {
+            redoBuffer.removeLast()
+        }
         val next = redoBuffer.removeLastOrNull() ?: return false
         finishComposition(bridge)
         undoBuffer.addLast(current)

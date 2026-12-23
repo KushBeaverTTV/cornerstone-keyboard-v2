@@ -332,15 +332,53 @@ def dispatch_agent(agent_id: str, text: str) -> str:
 CLIP_MAX_BYTES = 100_000
 
 
+def _wayland_env() -> dict[str, str]:
+    """Build an env with WAYLAND_DISPLAY even when started at login before Hyprland."""
+    env = os.environ.copy()
+    if env.get("WAYLAND_DISPLAY"):
+        return env
+    runtime_dir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    env["XDG_RUNTIME_DIR"] = runtime_dir
+    # Ask systemd user session first (Hyprland imports WAYLAND_DISPLAY here once running).
+    try:
+        out = subprocess.check_output(
+            ["systemctl", "--user", "show-environment"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        )
+        for line in out.splitlines():
+            if line.startswith("WAYLAND_DISPLAY=") and line.split("=", 1)[1].strip():
+                env["WAYLAND_DISPLAY"] = line.split("=", 1)[1].strip()
+                return env
+    except Exception:
+        pass
+    # Fallback: scan XDG_RUNTIME_DIR for an active Wayland socket (preferring one with a .lock).
+    try:
+        rdir = Path(runtime_dir)
+        sockets = sorted(
+            p for p in rdir.glob("wayland-*")
+            if not p.name.endswith(".lock") and p.is_socket()
+        )
+        locked = [p for p in sockets if (rdir / f"{p.name}.lock").exists()]
+        chosen = (locked or sockets)[:1]
+        if chosen:
+            env["WAYLAND_DISPLAY"] = chosen[0].name
+    except Exception:
+        pass
+    return env
+
+
 def read_clipboard() -> str | None:
     """Text on the PC clipboard, or None. Never returns what a password manager marked secret."""
-    types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=3)
+    env = _wayland_env()
+    types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=3, env=env)
     offered = types.stdout.split()
     if types.returncode != 0 or "x-kde-passwordManagerHint" in offered:
         return None
     if not any(t.startswith("text/") or t in ("UTF8_STRING", "STRING", "TEXT") for t in offered):
         return None
-    out = subprocess.run(["wl-paste", "--no-newline", "--type", "text"], capture_output=True, timeout=3)
+    out = subprocess.run(["wl-paste", "--no-newline", "--type", "text"], capture_output=True, timeout=3, env=env)
     if out.returncode != 0 or not out.stdout or len(out.stdout) > CLIP_MAX_BYTES:
         return None
     return out.stdout.decode("utf-8", errors="replace")
@@ -348,12 +386,14 @@ def read_clipboard() -> str | None:
 
 def write_clipboard(text: str) -> bool:
     # wl-copy keeps a child alive to serve the clipboard, so its output must not be a pipe.
+    env = _wayland_env()
     done = subprocess.run(
         ["wl-copy", "--type", "text/plain;charset=utf-8"],
         input=text.encode("utf-8"),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         timeout=3,
+        env=env,
     )
     return done.returncode == 0
 

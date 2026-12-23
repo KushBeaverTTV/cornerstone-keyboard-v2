@@ -16,9 +16,11 @@ import android.view.inputmethod.InputMethodManager
 import androidx.core.content.ContextCompat
 import com.cornerstone.keyboard.data.DictationBackendType
 import com.cornerstone.keyboard.data.KeyboardSettings
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -124,6 +126,16 @@ class DictationCoordinator(
     private val wisprTrigger: (Context, String, Boolean) -> WisprTriggerResult = { context, action, legacy ->
         WisprFlowBridge.triggerInstant(context, action, legacy)
     },
+    private val hasAudioPermission: () -> Boolean = {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    },
+    private val pcEndpointResolver: (List<String>, String, String) -> String = { hosts, fallback, token ->
+        com.cornerstone.keyboard.agent.AgentHubClient.autoResolvePcDictationEndpoint(hosts, fallback, token)
+    },
+    private val pcAudioRecorder: (() -> ByteArray)? = null,
+    private val pcTranscriptPoster: ((String, String, ByteArray) -> String?)? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
 ) {
     private var speechRecognizer: SpeechRecognizer? = null
     private var pcRecordingJob: Job? = null
@@ -385,7 +397,7 @@ class DictationCoordinator(
     }
 
     private fun startPcBridgeRecording(settings: KeyboardSettings) {
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        if (!hasAudioPermission()) {
             emitState(
                 DictationUiState.StatusBanner(
                     message = "Grant microphone permission for PC dictation",
@@ -395,15 +407,13 @@ class DictationCoordinator(
             )
             return
         }
-        val resolvedEndpoint = com.cornerstone.keyboard.agent.AgentHubClient.autoResolvePcDictationEndpoint(
-            candidates = settings.pcDictationHosts,
-            fallback = settings.pcDictationEndpoint,
-            token = settings.pcDictationToken,
-        ).trim().trimEnd('/')
-        if (!resolvedEndpoint.startsWith("http://") && !resolvedEndpoint.startsWith("https://")) {
+        val hasEndpointConfig = (settings.pcDictationHosts + settings.pcDictationEndpoint)
+            .map { it.trim() }
+            .any { it.startsWith("http://") || it.startsWith("https://") }
+        if (!hasEndpointConfig) {
             emitState(
                 DictationUiState.StatusBanner(
-                    message = "PC Dictation Bridge not reachable — check Tailscale/USB",
+                    message = "PC Dictation Bridge not configured — check Settings",
                     actionLabel = "Settings",
                     actionKind = BannerAction.OPEN_DICTATION_SETTINGS,
                 )
@@ -415,22 +425,53 @@ class DictationCoordinator(
         activeInternalBackend = DictationBackendType.PC_BRIDGE
         pcRecordingActive = true
         emitState(DictationUiState.Listening("PC Quality (tap mic to finish)"))
-        pcRecordingJob = scope.launch(Dispatchers.IO) {
-            val pcm = recordMono16kPcm()
+        pcRecordingJob = scope.launch(ioDispatcher) {
+            // Resolve USB/Tailscale off the main thread while audio records so tapping mic never
+            // triggers NetworkOnMainThreadException or stalls on USB-first probing.
+            val endpointDeferred = async(ioDispatcher) {
+                pcEndpointResolver(
+                    settings.pcDictationHosts,
+                    settings.pcDictationEndpoint,
+                    settings.pcDictationToken,
+                ).trim().trimEnd('/')
+            }
+            val pcm = pcAudioRecorder?.invoke() ?: recordMono16kPcm()
             pcRecordingActive = false
+            if (!isActive) {
+                endpointDeferred.cancel()
+                return@launch
+            }
             if (pcm.isEmpty()) {
-                withContext(Dispatchers.Main) {
+                endpointDeferred.cancel()
+                withContext(mainDispatcher) {
                     activeInternalBackend = null
                     emitState(DictationUiState.StatusBanner("Could not capture audio"))
                 }
                 return@launch
             }
-            withContext(Dispatchers.Main) {
+            withContext(mainDispatcher) {
                 emitState(DictationUiState.Processing("PC Quality"))
             }
+            val resolvedEndpoint = endpointDeferred.await()
+            if (!isActive) return@launch
+            if (!resolvedEndpoint.startsWith("http://") && !resolvedEndpoint.startsWith("https://")) {
+                withContext(mainDispatcher) {
+                    activeInternalBackend = null
+                    emitState(
+                        DictationUiState.StatusBanner(
+                            message = "PC Dictation Bridge not reachable — check Tailscale/USB",
+                            actionLabel = "Settings",
+                            actionKind = BannerAction.OPEN_DICTATION_SETTINGS,
+                        )
+                    )
+                }
+                return@launch
+            }
             val wav = encodeWav16kMono(pcm)
-            val transcript = postWavToPcBridge(resolvedEndpoint, settings.pcDictationToken, wav)
-            withContext(Dispatchers.Main) {
+            val transcript = pcTranscriptPoster?.invoke(resolvedEndpoint, settings.pcDictationToken, wav)
+                ?: postWavToPcBridge(resolvedEndpoint, settings.pcDictationToken, wav)
+            if (!isActive) return@launch
+            withContext(mainDispatcher) {
                 activeInternalBackend = null
                 emitState(DictationUiState.Idle)
                 if (!transcript.isNullOrBlank()) {

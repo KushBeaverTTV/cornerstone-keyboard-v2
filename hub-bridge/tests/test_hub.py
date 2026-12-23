@@ -66,6 +66,34 @@ class ClipTest(unittest.TestCase):
         self.assertEqual(self.call({"text": ""})[0], 400)
         self.assertEqual(self.call({"text": "x" * 100_001})[0], 400)
 
+    def test_wayland_env_recovers_socket_when_unset(self):
+        import socket as sock
+        old_wd = os.environ.pop("WAYLAND_DISPLAY", None)
+        old_xdg = os.environ.get("XDG_RUNTIME_DIR")
+        d = Path(self.dir.name)
+        sock_path = d / "wayland-9"
+        s = sock.socket(sock.AF_UNIX, sock.SOCK_STREAM)
+        try:
+            s.bind(str(sock_path))
+            (d / "wayland-9.lock").write_text("")
+            os.environ["XDG_RUNTIME_DIR"] = str(d)
+            # Shadow systemctl so the test exercises the runtime-dir socket fallback deterministically.
+            fake_sc = d / "systemctl"
+            fake_sc.write_text("#!/bin/sh\nexit 1\n")
+            fake_sc.chmod(0o755)
+            env = hub._wayland_env()
+            self.assertEqual(env.get("WAYLAND_DISPLAY"), "wayland-9")
+        finally:
+            s.close()
+            if old_wd is not None:
+                os.environ["WAYLAND_DISPLAY"] = old_wd
+            else:
+                os.environ.pop("WAYLAND_DISPLAY", None)
+            if old_xdg is not None:
+                os.environ["XDG_RUNTIME_DIR"] = old_xdg
+            else:
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+
 
 if __name__ == "__main__":
     unittest.main()

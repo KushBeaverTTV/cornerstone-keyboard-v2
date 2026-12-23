@@ -72,6 +72,10 @@ class HapticsController(private val context: Context) {
         if (!settings.soundOnKeypress) return
         handler.post {
             try {
+                // Respect silent/vibrate ringer modes even on phones where SoundPool ignores them.
+                if (audioManager != null && audioManager.ringerMode != AudioManager.RINGER_MODE_NORMAL) {
+                    return@post
+                }
                 if (settings.keySound == KeySound.CLICK) {
                     audioManager?.playSoundEffect(AudioManager.FX_KEY_CLICK, 0.35f)
                 } else {

@@ -345,22 +345,38 @@ fun ActionBarStrip(
                             .clip(RoundedCornerShape(10.dp))
                             .background(palette.chipSurface)
                             .clickable(onClick = onDismissBanner)
-                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Box(
                             Modifier
                                 .size(7.dp)
                                 .background(palette.actionKeySurface, CircleShape),
                         )
-                        Spacer(Modifier.width(7.dp))
+                        Spacer(Modifier.width(6.dp))
                         Text(
                             text = dictationState.message,
                             color = palette.chipText,
-                            fontSize = 12.sp,
+                            fontSize = 11.5.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
+                        Spacer(Modifier.width(6.dp))
+                        Surface(
+                            color = palette.actionKeySurface,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.clickable(onClick = onDismissBanner),
+                        ) {
+                            Text(
+                                text = "Type",
+                                color = palette.actionKeyText,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
                     }
                 }
                 is DictationUiState.StatusBanner -> {

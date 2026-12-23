@@ -526,4 +526,48 @@ class InputControllerTest {
         assertEquals(null, result.postWriteSnapshot)
     }
 
+    @Test
+    fun textEditUndoWorksOnFirstTapAndNeverLeaksAcrossFieldsOrPrivateMode() {
+        val settings = KeyboardSettings(autoCapitalize = false)
+        val appA = FakeInputBridge()
+        val ctrl = InputController()
+        ctrl.onStartField(appA, FieldContext.NORMAL, ImeActionKind.ENTER, false, settings)
+        ctrl.recordUndoPoint(appA)
+        appA.commitText("hello ", 1)
+        ctrl.recordUndoPoint(appA)
+        appA.commitText("world ", 1)
+        ctrl.recordUndoPoint(appA)
+
+        // First undo tap must immediately step back from "hello world " to "hello " (not a no-op).
+        assertTrue(ctrl.performUndo(appA))
+        assertEquals("hello ", appA.fullText)
+        assertTrue(ctrl.performRedo(appA))
+        assertEquals("hello world ", appA.fullText)
+
+        // Switching to a different field clears undo/redo history so App A text can never overwrite App B.
+        val appB = FakeInputBridge("keep me")
+        ctrl.onStartField(appB, FieldContext.NORMAL, ImeActionKind.ENTER, false, settings)
+        assertFalse(ctrl.performUndo(appB))
+        assertFalse(ctrl.performRedo(appB))
+        assertEquals("keep me", appB.fullText)
+
+        // Password/private fields never record undo history, and toggling incognito wipes existing history.
+        val secret = FakeInputBridge("s3cr3t")
+        ctrl.onStartField(secret, FieldContext.PASSWORD, ImeActionKind.DONE, false, settings)
+        ctrl.recordUndoPoint(secret)
+        secret.commitText("!", 1)
+        ctrl.recordUndoPoint(secret)
+        assertFalse(ctrl.performUndo(secret))
+        assertEquals("s3cr3t!", secret.fullText)
+
+        val normal = FakeInputBridge()
+        ctrl.onStartField(normal, FieldContext.NORMAL, ImeActionKind.ENTER, false, settings)
+        ctrl.recordUndoPoint(normal)
+        normal.commitText("draft ", 1)
+        ctrl.recordUndoPoint(normal)
+        ctrl.syncPrivacy(isPrivateField = true, isSensitiveField = false)
+        assertFalse(ctrl.performUndo(normal))
+        assertEquals("draft ", normal.fullText)
+    }
+
 }

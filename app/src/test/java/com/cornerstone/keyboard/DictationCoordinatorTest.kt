@@ -169,4 +169,55 @@ class DictationCoordinatorTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun pcDictationResolvesEndpointOffCallerThreadAndPostsTranscript() {
+        val callerThread = Thread.currentThread()
+        var resolverThread: Thread? = null
+        var postedUrl: String? = null
+        val intents = mutableListOf<com.cornerstone.keyboard.dictation.VoiceIntent>()
+        val states = mutableListOf<DictationUiState>()
+        val done = java.util.concurrent.CountDownLatch(1)
+        val scope = CoroutineScope(Dispatchers.Default)
+        val coordinator = DictationCoordinator(
+            context = ContextWrapper(null),
+            scope = scope,
+            onStateChange = { states.add(it) },
+            onVoiceIntent = {
+                intents.add(it)
+                done.countDown()
+            },
+            hasAudioPermission = { true },
+            pcEndpointResolver = { _, _, _ ->
+                resolverThread = Thread.currentThread()
+                "http://100.66.151.50:8787"
+            },
+            pcAudioRecorder = { ByteArray(640) { 1 } },
+            pcTranscriptPoster = { url, _, _ ->
+                postedUrl = url
+                "hello from pc"
+            },
+            ioDispatcher = Dispatchers.IO,
+            mainDispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            coordinator.onDictationButtonPressed(
+                KeyboardSettings(
+                    dictationBackend = DictationBackendType.PC_BRIDGE,
+                    pcDictationEndpoint = "http://100.66.151.50:8787",
+                    pcDictationHosts = listOf("http://127.0.0.1:8787", "http://100.66.151.50:8787"),
+                ),
+                isPrivateField = false,
+            )
+            assertTrue("PC dictation job did not finish", done.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue("Endpoint resolver must not run on caller/main thread", resolverThread != null && resolverThread !== callerThread)
+            assertEquals("http://100.66.151.50:8787", postedUrl)
+            assertEquals(
+                listOf(com.cornerstone.keyboard.dictation.VoiceIntent.CommitText("hello from pc")),
+                intents,
+            )
+        } finally {
+            scope.cancel()
+        }
+    }
 }

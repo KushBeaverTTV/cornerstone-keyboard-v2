@@ -2145,6 +2145,15 @@ class CornerstoneImeService :
     }
 
     private fun pasteFromPc() {
+        syncControllerPrivacy()
+        if (inputSnapshot.isSensitiveField) {
+            pcClipStatus = "Blocked in password fields."
+            return
+        }
+        if (isExternalWriteBlocked()) {
+            pcClipStatus = "Tap Type on the Wispr banner first."
+            return
+        }
         val current = settings
         val owner = currentEditorWriteOwner()
         haptics.onKeyPress(current)
